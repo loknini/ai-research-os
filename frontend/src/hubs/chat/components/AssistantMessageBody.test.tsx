@@ -3,6 +3,23 @@ import { describe, expect, it } from 'vitest'
 import { AssistantMessageBody } from './AssistantMessageBody'
 
 describe('AssistantMessageBody tool trace isolation', () => {
+  it('renders full retrieval details with no citation cards', () => {
+    const html = renderToStaticMarkup(
+      <AssistantMessageBody content="answer without citations" retrieval={{
+        question: 'apple', topK: 5, mode: 'keyword', elapsedMs: 12,
+        embedAvailable: false, denseBackend: 'none',
+        hits: [{
+          rank: 1, chunkId: 'c1', sourceId: 's1', docId: 'd1',
+          fileName: 'test.txt', filePath: '/test.txt', fileType: 'txt',
+          pageStart: 1, pageEnd: 1, content: 'apple evidence', score: 1,
+        }],
+      }} />
+    )
+    expect(html).toContain('本次检索详情')
+    expect(html).toContain('apple evidence')
+    expect(html).not.toContain('引用来源（')
+  })
+
   it('does not render raw tool protocol or a production debug panel', () => {
     const html = renderToStaticMarkup(
       <AssistantMessageBody

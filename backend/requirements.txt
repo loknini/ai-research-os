@@ -17,5 +17,6 @@ python-multipart>=0.0.9
 aiosqlite>=0.20
 jsonschema>=4.22,<5
 PyMuPDF>=1.24
-# RAG 向量候选加速。固定 pre-v1 已验证版本；运行时仍保留 FTS/流式余弦降级。
-sqlite-vec==0.1.9
+# RAG 向量检索。固定已验证版本；运行时仍保留 FTS/流式余弦降级。
+faiss-cpu==1.15.0
+numpy>=1.25,<3

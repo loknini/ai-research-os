@@ -8,6 +8,9 @@ from .v0001_baseline import BaselineContext
 from . import v0001_baseline
 from . import v0002_rag_resume
 from . import v0003_rag_incremental
+from . import v0004_rag_provenance
+from . import v0005_rag_index_io
+from . import v0006_rag_faiss
 from ..schema import validate_schema
 
 
@@ -25,6 +28,7 @@ def build_migrations(
         await validate_schema(
             conn,
             space_tables=context.space_tables,
+            schema_version=1,
             require_foreign_keys=False,
         )
 
@@ -50,6 +54,27 @@ def build_migrations(
             checksum=v0003_rag_incremental.CHECKSUM,
             upgrade=v0003_rag_incremental.upgrade,
             validate=v0003_rag_incremental.validate,
+        ),
+        Migration(
+            version=v0004_rag_provenance.VERSION,
+            name=v0004_rag_provenance.NAME,
+            checksum=v0004_rag_provenance.CHECKSUM,
+            upgrade=v0004_rag_provenance.upgrade,
+            validate=v0004_rag_provenance.validate,
+        ),
+        Migration(
+            version=v0005_rag_index_io.VERSION,
+            name=v0005_rag_index_io.NAME,
+            checksum=v0005_rag_index_io.CHECKSUM,
+            upgrade=v0005_rag_index_io.upgrade,
+            validate=v0005_rag_index_io.validate,
+        ),
+        Migration(
+            version=v0006_rag_faiss.VERSION,
+            name=v0006_rag_faiss.NAME,
+            checksum=v0006_rag_faiss.CHECKSUM,
+            upgrade=v0006_rag_faiss.upgrade,
+            validate=v0006_rag_faiss.validate,
         ),
     )
 

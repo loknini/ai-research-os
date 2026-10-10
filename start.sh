@@ -157,7 +157,7 @@ REQUIREMENTS_HASH=$("$VENV_PYTHON" -c 'import hashlib, pathlib, sys; print(hashl
 INSTALLED_REQUIREMENTS_HASH=$(cat "$REQUIREMENTS_STAMP" 2>/dev/null || true)
 BACKEND_IMPORTS_READY=""
 if [ "$REQUIREMENTS_HASH" = "$INSTALLED_REQUIREMENTS_HASH" ] && \
-   "$VENV_PYTHON" -c "import aiosqlite, dotenv, fastapi, jsonschema, multipart, pydantic, pydantic_settings, pymupdf, requests, sqlite3, sqlite_vec, uvicorn; c=sqlite3.connect(':memory:'); c.enable_load_extension(True); sqlite_vec.load(c); assert c.execute('select vec_version()').fetchone()[0]" >/dev/null 2>&1; then
+   "$VENV_PYTHON" -c "import aiosqlite, dotenv, fastapi, faiss, jsonschema, multipart, numpy, pydantic, pydantic_settings, pymupdf, requests, uvicorn; i=faiss.IndexFlatL2(2); v=numpy.array([[1.,0.]],dtype=numpy.float32); i.add(v); assert i.search(v,1)[0][0,0] == 0" >/dev/null 2>&1; then
   BACKEND_IMPORTS_READY=1
 fi
 if [ -z "$BACKEND_IMPORTS_READY" ]; then
@@ -166,7 +166,7 @@ if [ -z "$BACKEND_IMPORTS_READY" ]; then
     echo "后端依赖安装失败，请手动执行: $VENV_PYTHON -m pip install -r backend/requirements.txt" >&2
     exit 1
   }
-  "$VENV_PYTHON" -c "import aiosqlite, dotenv, fastapi, jsonschema, multipart, pydantic, pydantic_settings, pymupdf, requests, sqlite3, sqlite_vec, uvicorn; c=sqlite3.connect(':memory:'); c.enable_load_extension(True); sqlite_vec.load(c); assert c.execute('select vec_version()').fetchone()[0]" >/dev/null 2>&1 || {
+  "$VENV_PYTHON" -c "import aiosqlite, dotenv, fastapi, faiss, jsonschema, multipart, numpy, pydantic, pydantic_settings, pymupdf, requests, uvicorn; i=faiss.IndexFlatL2(2); v=numpy.array([[1.,0.]],dtype=numpy.float32); i.add(v); assert i.search(v,1)[0][0,0] == 0" >/dev/null 2>&1 || {
     echo "后端依赖安装后仍无法导入，请检查上方 pip 输出" >&2
     exit 1
   }

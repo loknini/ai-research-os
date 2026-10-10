@@ -1,4 +1,4 @@
-"""本地嵌入引擎：基于 transformers + torch，支持 Qwen3-Embedding-0.6B。
+"""本地嵌入引擎：基于 transformers + torch，支持 Qwen3 和 BGE v1/v1.5。
 
 模型从 ModelScope 下载，首次调用自动初始化，后续复用缓存。
 
@@ -14,7 +14,7 @@
   * **零启动开销**：torch / transformers 延迟导入，首次 ``embed()`` 才加载。
   * **线程安全**：``load()`` 加锁，多 worker 不重复加载。
   * **设备自适应**：CUDA 可用自动用 GPU，否则 CPU。
-  * **Last-token pooling**：Qwen3 官方推荐，优于 mean pooling。
+  * **模型适配**：Qwen3 使用 last-token pooling；BGE 使用 CLS pooling。
   * **L2 归一化**：输出向量已归一化，可直接用余弦内积检索。
 """
 from __future__ import annotations
@@ -33,6 +33,49 @@ logger = logging.getLogger(__name__)
 # 延迟导入 torch / transformers（避免模块加载时拖慢启动）
 _torch = None
 _transformers = None
+_IMPORT_LOCK = threading.Lock()
+
+_QWEN_QUERY_INSTRUCTION = "Given a research question, retrieve relevant passages that answer it"
+_BGE_QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages:"
+
+
+def local_embedding_options(model_id: str, revision: str = "") -> Dict[str, Any]:
+    """只读识别 BGE 快照；不导入推理依赖或触发下载。"""
+    names = model_id.lower()
+    probe = probe_local_model(model_id, revision)
+    if probe.get("resolvable"):
+        import json
+        try:
+            cfg = json.loads((Path(probe["path"]) / "config.json").read_text(encoding="utf-8"))
+            names += " " + str(cfg.get("_name_or_path") or "").lower()
+        except (OSError, ValueError, TypeError):
+            pass
+    # BGE-M3/ICL use different pipelines and must not enter the BERT CLS branch.
+    if re.search(r"bge-(?:small|base|large)-(en|zh)(?:-v1\.5)?(?:[^a-z0-9]|$)", names):
+        chinese = bool(re.search(r"bge-(?:small|base|large)-zh", names))
+        return {"pooling": "cls", "max_length": 512,
+                "query_instruction": ("为这个句子生成表示以用于检索相关文章："
+                                      if chinese else _BGE_QUERY_INSTRUCTION),
+                "pipeline_revision": "bge-cls-v1"}
+    return {"pooling": "last_token", "max_length": 8192,
+            "query_instruction": "", "pipeline_revision": ""}
+
+
+def effective_local_query_instruction(options: Dict[str, Any], instruction: str) -> str:
+    """旧 Qwen 默认提示在 BGE 上替换为官方提示；保留显式自定义内容。"""
+    instruction = (instruction or "").strip()
+    if options["pooling"] == "cls" and instruction in ("", _QWEN_QUERY_INSTRUCTION):
+        return options["query_instruction"]
+    return instruction
+
+
+def _cpu_thread_limit() -> int:
+    default = min(4, max(1, (os.cpu_count() or 2) // 2))
+    try:
+        value = int(os.environ.get("RAG_CPU_THREADS", str(default)))
+    except ValueError:
+        value = default
+    return min(max(1, value), os.cpu_count() or default)
 
 
 def _model_cache_name(model_id: str, revision: str = "") -> str:
@@ -46,11 +89,20 @@ def _model_cache_name(model_id: str, revision: str = "") -> str:
 
 def _ensure_imports() -> None:
     global _torch, _transformers
-    if _torch is None:
-        import torch as _t
-        import transformers as _tr
-        _torch = _t
-        _transformers = _tr
+    with _IMPORT_LOCK:
+        if _torch is None:
+            os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+            import torch as _t
+            # Configure before loading weights or running any inference.
+            _t.set_num_threads(_cpu_thread_limit())
+            try:
+                _t.set_num_interop_threads(1)
+            except RuntimeError:
+                logger.debug("local_embed.interop_threads_already_initialized")
+            import transformers as _tr
+            _torch = _t
+            _transformers = _tr
+            logger.info("local_embed.cpu_threads threads=%s", _t.get_num_threads())
 
 
 class LocalEmbedder:
@@ -65,6 +117,8 @@ class LocalEmbedder:
         self._revision: str = ""
         self._last_error: str = ""  # 最近一次 load/embed 失败原文（供设置页提示）
         self._lock = threading.Lock()
+        self._options = {"pooling": "last_token", "max_length": 8192,
+                         "query_instruction": "", "pipeline_revision": ""}
 
     # ------------------------------------------------------------------
     # 模型路径解析 & 下载
@@ -211,13 +265,15 @@ class LocalEmbedder:
             try:
                 _ensure_imports()
                 resolved = self._resolve_model_path(model_path, revision)
+                self._options = local_embedding_options(str(resolved), revision)
+                padding_side = "right" if self._options["pooling"] == "cls" else "left"
                 # 设备选择
                 self._device = _torch.device(
                     "cuda" if _torch.cuda.is_available() else "cpu")
                 # 分词器
                 self._tokenizer = _transformers.AutoTokenizer.from_pretrained(
                     str(resolved), trust_remote_code=False, local_files_only=True,
-                    padding_side="left", truncation_side="left")
+                    padding_side=padding_side, truncation_side=padding_side)
                 # 模型
                 self._model = _transformers.AutoModel.from_pretrained(
                     str(resolved), trust_remote_code=False, local_files_only=True,
@@ -247,7 +303,7 @@ class LocalEmbedder:
         self,
         texts: List[str],
         *,
-        max_length: int = 8192,
+        max_length: Optional[int] = None,
         is_query: bool = False,
         instruction: str = "",
     ) -> Optional[List[List[float]]]:
@@ -257,18 +313,24 @@ class LocalEmbedder:
         try:
             _ensure_imports()
             prepared = list(texts)
+            cls_pooling = self._options["pooling"] == "cls"
+            instruction = effective_local_query_instruction(self._options, instruction)
             if is_query and instruction:
-                prepared = [f"Instruct: {instruction}\nQuery: {text}" for text in prepared]
+                if cls_pooling:
+                    prepared = [f"{instruction} {text}" for text in prepared]
+                else:
+                    prepared = [f"Instruct: {instruction}\nQuery: {text}" for text in prepared]
             # Qwen3-Embedding 以最后一个 token 做 pooling；显式 EOS 保证语义位置稳定。
             eos = self._tokenizer.eos_token or ""
-            if eos:
+            if eos and not cls_pooling:
                 prepared = [text if text.endswith(eos) else text + eos for text in prepared]
             # 分词
             batch_dict = self._tokenizer(
                 prepared,
                 padding=True,
                 truncation=True,
-                max_length=max_length,
+                max_length=(min(max_length or 512, 512) if cls_pooling
+                            else max_length or 8192),
                 return_tensors="pt",
             )
             batch_dict = batch_dict.to(self._device)
@@ -280,7 +342,9 @@ class LocalEmbedder:
             attention_mask = batch_dict["attention_mask"]
             left_padding = (
                 attention_mask[:, -1].sum() == attention_mask.shape[0])
-            if left_padding:
+            if cls_pooling:
+                embeddings = last_hidden[:, 0]
+            elif left_padding:
                 embeddings = last_hidden[:, -1]
             else:
                 seq_lens = attention_mask.sum(dim=1) - 1
@@ -624,4 +688,5 @@ def get_active_download() -> Optional[Dict[str, Any]]:
 
 
 __all__ = ["LocalEmbedder", "get_local_embedder", "scan_local_models", "probe_local_model",
+           "local_embedding_options", "effective_local_query_instruction",
            "download_in_background", "get_download_status", "get_active_download"]

@@ -123,7 +123,7 @@ AI-Research-OS 把论文管理、任务追踪、知识沉淀、实验管理与 A
 | 博查 Bocha Key | — | **仅 Agent 联网搜索需要**（不配置则自动降级 Wikipedia） |
 
 > Windows 用户建议使用 PowerShell 运行 `start.ps1`；macOS / Linux 用户使用 `start.sh` 或手动启动。
-> Python 后端依赖见 `backend/requirements.txt`：`fastapi`、`uvicorn[standard]`、`pydantic`、`pydantic-settings`、`python-dotenv`、`requests`、`python-multipart`、`aiosqlite`、`jsonschema`、`PyMuPDF`、`sqlite-vec`（**不含 `openai`**）。`sqlite-vec` 是默认安装的轻量向量加速层，启动脚本会验证扩展可加载；运行时仍保留 FTS5 + 流式余弦降级。
+> Python 后端依赖见 `backend/requirements.txt`：`fastapi`、`uvicorn[standard]`、`pydantic`、`pydantic-settings`、`python-dotenv`、`requests`、`python-multipart`、`aiosqlite`、`jsonschema`、`PyMuPDF`、`faiss-cpu`、`numpy`（**不含 `openai`**）。FAISS CPU 是默认向量检索引擎，启动脚本会执行原生索引增添与查询检查；SQLite 保留切片、向量真源及 FTS5，异常时支持有界内存的流式余弦降级。旧版升级步骤见 [运维文档](docs/OPERATIONS.md#faiss-迁移)。
 
 ---
 

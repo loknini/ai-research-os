@@ -1,3 +1,4 @@
+import type { RagRetrieval } from '@/types/rag'
 import { streamChatCompletion, addMessageAPI } from './chatApi'
 import { useGenerationStore } from '@/stores/generationStore'
 import { generateId, stripToolCallTrace } from '@/utils'
@@ -27,6 +28,7 @@ export interface ActiveGeneration {
   contextInfo?: ChatContextInfo
   usage?: TokenUsage
   ragSources?: RagSource[]
+  ragRetrieval?: RagRetrieval
   hadError: boolean
   finalMessage?: Message
 }
@@ -168,6 +170,7 @@ class ChatGenerationManager {
     const toolResults: ToolResult[] = []
     let reasoningRef: ReasoningStep[] = []
     let ragSourcesRef: RagSource[] = []
+    let retrievalRef: RagRetrieval | undefined
     const textPacer = new StreamingTextPacer((chunk) => {
       state.streamingContent = appendAssistantDelta(state.streamingContent, chunk)
       if (state.phase !== 'writing') state.phase = 'writing'
@@ -266,6 +269,11 @@ class ChatGenerationManager {
         (usage) => {
           state.usage = addTokenUsage(state.usage, usage)
           this.notify(conversationId)
+        },
+        (retrieval) => {
+          retrievalRef = retrieval
+          state.ragRetrieval = retrieval
+          this.notify(conversationId)
         }
       )
 
@@ -306,10 +314,11 @@ class ChatGenerationManager {
         metadata: {
           ...(reasoningRef.length > 0 ? { reasoning: reasoningRef } : {}),
           ...(ragSourcesRef.length > 0 ? { ragSources: ragSourcesRef } : {}),
+          ...(retrievalRef ? { ragRetrieval: retrievalRef } : {}),
         },
       }
       // 无 metadata 时不传 undefined，保持后端结构干净
-      if (!reasoningRef.length && !ragSourcesRef.length) {
+      if (!reasoningRef.length && !ragSourcesRef.length && !retrievalRef) {
         assistantMessage.metadata = undefined
       }
       await addMessageAPI(conversationId, assistantMessage)

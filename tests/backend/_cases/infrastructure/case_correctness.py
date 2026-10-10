@@ -382,13 +382,13 @@ def verify_startup_dependency_sync() -> None:
         )
         check(
             f"{label} 启动脚本预检 jsonschema",
-            "import aiosqlite, dotenv, fastapi, jsonschema" in source,
+            all(token in source for token in ("aiosqlite", "dotenv", "fastapi", "jsonschema")),
         )
         check(
-            f"{label} 启动脚本真实加载 sqlite-vec",
+            f"{label} 启动脚本验证 FAISS 原生检索",
             all(token in source for token in (
-                "pymupdf", "sqlite_vec", "enable_load_extension(True)",
-                "vec_version()",
+                "pymupdf", "faiss", "IndexFlatL2",
+                "i.search(v,1)",
             )),
         )
 

@@ -12,16 +12,20 @@
 | Node.js | ≥ 22 | 是（仅前端） |
 | Git | 任意 | 使用 Git 项目或新建受管理研发项目时需要；普通目录副本模式可不用 |
 
-后端直接依赖共 11 个包（`backend/requirements.txt`）：
+后端直接依赖共 12 个包（`backend/requirements.txt`）：
 
 ```
 fastapi>=0.110      uvicorn[standard]>=0.29   pydantic>=2.6
 pydantic-settings>=2.2   python-dotenv>=1.0   requests>=2.31
 python-multipart>=0.0.9  aiosqlite>=0.20       jsonschema>=4.22,<5
-PyMuPDF>=1.24           sqlite-vec==0.1.9
+PyMuPDF>=1.24           faiss-cpu==1.15.0     numpy>=1.25,<3
 ```
 
-`requests` 只给 `scripts/formula_service.py` 用；`python-multipart` 给备份上传用；`jsonschema` 校验专家团队节点的结构化输出；`PyMuPDF` 解析 RAG PDF；`sqlite-vec` 加速本地向量候选检索。**没有 openai SDK**，LLM 客户端是标准库实现。sqlite-vec 扩展缺失时 RAG 仍可回退 FTS5 + 流式余弦，但正式安装将其作为默认依赖并在启动时做扩展加载冒烟检查。
+`requests` 给公式服务用；`python-multipart` 给备份上传用；
+`jsonschema` 校验结构化输出；`PyMuPDF` 解析 PDF；`faiss-cpu` 与 NumPy 提供本地精确向量检索。
+**没有 openai SDK**。FAISS 是必需原生依赖，启动检查实际执行 add/search。
+本机实测 Python 3.12.3 / Windows x64，faiss-cpu 1.15.0 / NumPy 2.5.3；
+其它平台需有适用 wheel。索引运行不需要 GPU。
 
 ### 研发工作区安全边界
 
@@ -325,3 +329,87 @@ pytest 在 `tests/backend/` 发现 15 个领域测试模块。共享夹具为复
 工作流失败会返回非零状态。若要在 GitHub 服务端禁止绕过红灯合并，还需在仓库
 `Settings → Rules → Rulesets` 中为 `main` 启用“Require status checks to pass”，并选择
 `Frontend and backend verification`。这是仓库权限设置，无法仅通过工作流文件强制开启。
+
+
+## 本地文档索引流水线
+
+点击重新索引后，后台先枚举文件，再由一个独立 PDF 进程完成抽取、清洗、段落重建与切片。
+协调器收到一篇文档后写入暂存代，随即按批嵌入；此时 PDF 进程可以继续处理后续文档。
+预读最多两篇文档（包含正在抽取的一篇），队列满后停止继续读取。
+本地嵌入维持每批 8 个切片，API 每批 16 个；推理在线程中执行，数据库写入仍由协调器顺序提交。
+TXT/Markdown 在线程中抽取，不启动 PDF 子进程。
+
+界面阶段“解析与嵌入并行”中的切片总数是**当前已发现的数量**，后续解析会继续增加；
+进度采用单调的估算值，最终激活成功后才到 100%。未配置嵌入或初次推理失败时仍可生成关键词索引；
+已经写入部分向量后遇到推理失败则保留断点并报失败。
+
+取消、失败或服务正常停止时会结束预读和 PDF 子进程。正在执行的嵌入批次会先返回，
+随后检查取消状态，取消后不再写入该批向量。已提交的文档和向量保留为不可见暂存代，支持后台任务断点恢复。
+重建期间检索继续使用旧的活动代，完成后先准备 FAISS 快照，再统一切换活动代；
+再次提交全新重建任务仍会清理旧暂存代，复用文件指纹、清洗后内容与相同 profile 的向量缓存。
+
+PDF 正文重建规则为 `paragraph-source-v3`，版面规则为 `layout-v1`：允许同字号、同栏且行距连续的正文跨独立文本块连接，
+兼容首行缩进与 OCR 微小倾斜，仍保留真正的段落、章节、列表、公式和表格分隔。
+正文按栏位重排；局部重复页边文字与标题/页码配对用于识别页眉页脚，图题、图内文字和旁注独立成片。
+跨页段落只有满足布局与句子连续性证据才连接，切片页码取自逐段来源，不能假定重建文本仍按物理页连续排列。
+全页扫描图片不充当图示范围；缺少可验证局部图形证据的图题标为待确认，疑似错误字符保留并提示核对，不做全局替换。
+检索预览保留存储正文中的换行，浏览器还会根据容器宽度自动折行；不以“零换行”判断切片质量。
+旧版活动切片不会在显示时改写，升级后需要提交一次新的“重新索引”任务；新任务会重新抽取旧签名的文档，
+相同文本与同一模型规格的向量缓存仍可复用。规则版本不一致的暂存断点会报失败，避免同一代混入两种正文重建结果。
+
+## FAISS 迁移
+
+新安装直接安装 backend/requirements.txt；正式环境不再安装 sqlite-vec。
+升级已有 vec0 虚表的数据库时，必须先停止旧后端，再在**原虚拟环境仍安装旧扩展时**
+完成一次旧派生表清理。否则 SQLite 无法 DROP vec0，会报 no such module: vec0。
+不要修改 v1–v5 或 schema_migrations 校验和，不要删除 rag_chunks、embedding 或原文文件。
+
+PowerShell（DATA_DIR / DB_PATH 自定义部署需使用实际数据库路径）：
+
+```powershell
+.\stop.ps1
+# 尚未卸载旧 sqlite-vec 的环境中；只删除可再生成的向量投影。
+@'
+import sqlite3
+import sqlite_vec
+from pathlib import Path
+path = Path("data/ai_research_os.db").resolve()
+assert path.is_file()
+with sqlite3.connect(path) as conn:
+    conn.enable_load_extension(True)
+    sqlite_vec.load(conn)
+    conn.execute("DROP TABLE IF EXISTS rag_vec")
+    conn.enable_load_extension(False)
+'@ | .venv\Scripts\python.exe -
+.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
+.venv\Scripts\python.exe -m scripts.database
+# v6 一次性建立 revision 日志/索引元信息；以下仅复用存量向量，不再跑 PDF/Embedding。
+.venv\Scripts\python.exe -m scripts.build_faiss_index
+.venv\Scripts\python.exe -m pip uninstall -y sqlite-vec
+.venv\Scripts\python.exe -m pip check
+.\start.ps1
+```
+
+已经提前卸载旧扩展的用户，可在独立临时维护环境安装旧 sqlite-vec 完成 DROP，
+正式运行环境保持仅依赖 FAISS。历史 baseline 中的 rag_vec_meta 定义保留用于迁移校验，
+v6 会删除它；应用不再导入或加载 SQLite 向量扩展。
+
+配置（重启生效）：
+
+| 环境变量 | 默认 | 作用 |
+|---|---:|---|
+| RAG_FAISS_THREADS | 4 | 每个 FAISS 调用线程的 OpenMP 上限 |
+| RAG_FAISS_SEARCH_CONCURRENCY | 2 | 每 worker 的 FAISS 执行线程数上限 |
+| RAG_FAISS_CACHE_MB | 512 | 每 worker 常驻缓存预算，包含 ID 映射估算 |
+| RAG_FAISS_DIR | DATA_DIR/rag/faiss | 派生索引文件目录 |
+| RAG_CPU_THREADS | 4 | 本地 Embedding 的 CPU 线程上限 |
+
+预算不是整个进程的内存硬限制：查询构建、增量复制与 Embedding 仍需临时内存；
+单个源超预算时只临时构建并检索，不常驻，后续访问会重新加载。多 worker 的预算会叠加。
+索引放本机磁盘；多个部署各用自己的 DATA_DIR/数据库，不共享一份索引目录。
+旧快照和未发布目录保留至少 24 小时，后台空闲时清理不再被 DB 引用的目录。
+DROP 不会自动缩小 SQLite 文件；不要为了缩文件在启动时执行大库 VACUUM。
+
+本次环境和验收记录：
+logs/faiss-migration-environment-2026-10-09.json（迁移前依赖），
+data/evals/faiss-migration-2026-10-09/（安装验证、性能和数据核对）。

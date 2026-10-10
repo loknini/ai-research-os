@@ -15,7 +15,7 @@ export default function ChatHub() {
     drawerOpen, setDrawerOpen, activeMenuId, setActiveMenuId, sidebarWidth,
     isResizingSidebar, startResizeSidebar, resetSidebarWidth, contextInfo, ctxExpanded,
     setCtxExpanded, reasoningSteps, streamPanelOpen, setStreamPanelOpen,
-    streamingRagSources, ragEnabled, ragSourceIds, setRagSourceIds, ragSourcesList,
+    streamingRagSources, streamingRagRetrieval, ragEnabled, ragSourceIds, setRagSourceIds, ragSourcesList,
     ragPickerOpen, setRagPickerOpen, scrollRef, inputRef, toggleRag,
     createNewConversation, deleteConversation, startEditTitle, saveTitle, sendMessage,
     handleCancel, startEditMessage, regenerate, editMessage, switchBranch,
@@ -141,6 +141,7 @@ export default function ChatHub() {
           onToggleStreamPanel={() => setStreamPanelOpen((value) => !value)}
           streamingContent={streamingContent}
           streamingRagSources={streamingRagSources}
+          streamingRagRetrieval={streamingRagRetrieval}
           generationPhase={genPhase}
           generationElapsed={genElapsed}
         />

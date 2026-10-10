@@ -1,3 +1,5 @@
+import type { RagRetrieval } from '@/types/rag'
+import { RagRetrievalDetails } from '@/components/RagRetrievalDetails'
 import { useCallback, useMemo, useState } from 'react'
 import { stripToolCallTrace } from '@/utils'
 import type { ChatContentPart, RagSource, ReasoningStep } from '../types'
@@ -24,10 +26,12 @@ export function AssistantMessageBody({
   content,
   reasoning,
   sources,
+  retrieval,
 }: {
   content: string | ChatContentPart[]
   reasoning?: ReasoningStep[]
   sources?: RagSource[]
+  retrieval?: RagRetrieval
 }) {
   const [openRank, setOpenRank] = useState<number | null>(null)
   const handleCitationClick = useCallback((rank: number) => {
@@ -48,6 +52,7 @@ export function AssistantMessageBody({
         sources={sources}
         onCitationClick={sources?.length ? handleCitationClick : undefined}
       />
+      {retrieval && <RagRetrievalDetails retrieval={retrieval} citedRanks={sources?.map((s) => s.rank)} />}
       {sources && sources.length > 0 && (
         <RagCitations sources={sources} openRank={openRank} onOpenRank={setOpenRank} />
       )}

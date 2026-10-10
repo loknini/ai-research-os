@@ -59,6 +59,10 @@ _FAKE_EMBEDDING_SPEC = {
 }
 rag_service._current_embedding_spec = lambda: dict(_FAKE_EMBEDDING_SPEC)
 llm_client.embed_exact = lambda texts, **kwargs: fake_embed(texts)
+# Retrieval quality must not read a local Cross-Encoder setting and download a model.
+_quality_settings = rag_service.effective_quality_settings()
+rag_service.effective_quality_settings = lambda: {**_quality_settings, "rerankMode": "rules"}
+
 
 SPACE = "qa_space"
 
@@ -218,11 +222,10 @@ async def main() -> None:
     assert all("url" in h and "title" in h for h in r4["hits"])
     print("PASS RRF融合检索:", r4["mode"])
 
-    # 11) vector_index：暴力余弦 + faiss 缺省回退
+    # 11) vector_index：余弦助手与默认 FAISS 后端
     from backend.server.rag import vector_index as _vi
     assert abs(_vi.cosine([1.0, 0.0], [1.0, 0.0]) - 1.0) < 1e-6
-    assert _vi.backend_name() == "brute"  # 默认不自动启用 faiss
-    assert _vi.faiss_topk([1.0], [("a", [1.0])], 1) is None  # 未显式启用返回 None
+    assert _vi.backend_name() == "faiss"
     print("PASS vector_index 默认行为")
 
     # 12) 本地模型只读扫描/探针（不触发下载、不加载 torch）
@@ -560,10 +563,10 @@ async def main() -> None:
                 type(_lc), "embedding_provider",
                 new_callable=_mock2.PropertyMock, return_value="local"):
             _v2 = await rag_service._embed_texts(
-                [f"t{i}" for i in range(40)], on_batch=_cb)
-        assert _v2 is not None and len(_v2) == 40, _v2
-        assert [d for d, _ in _cb_calls] == [40], _cb_calls
-        print("PASS 本地 batch=64 + 回调累计值")
+                [f"t{i}" for i in range(19)], on_batch=_cb)
+        assert _v2 is not None and len(_v2) == 19, _v2
+        assert [d for d, _ in _cb_calls] == [8, 16, 19], _cb_calls
+        print("PASS 本地 batch=8 + 回调累计值")
     finally:
         del _lc.embed_with_fallback  # 恢复类方法，避免污染后继用例
 

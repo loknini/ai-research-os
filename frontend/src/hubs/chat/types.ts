@@ -48,6 +48,7 @@ interface Message {
   siblingCount?: number           // 同级兄弟数（用于分支导航）
   siblingIndex?: number           // 当前在兄弟列表中的索引
   siblingIds?: string[]           // 所有兄弟消息 id
+  ragRetrieval?: import('@/types/rag').RagRetrieval
   ragSources?: RagSource[]        // RAG 接地回答引用的文档片段（溯源卡片）
 }
 
@@ -60,6 +61,8 @@ interface RagSource {
   pageStart: number
   pageEnd: number
   snippet: string
+  docId?: string
+  provenance?: import('@/types/rag').RagProvenance | null
   score: number
   url?: string | null
   title?: string | null

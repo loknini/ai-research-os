@@ -14,7 +14,7 @@
 | 覆盖方式 | `DB_PATH`（优先） > `DATA_DIR`/ai_research_os.db > 默认 |
 | 驱动 | `aiosqlite`（异步）；`scripts/obsidian_service.py` 是唯一例外，仍用同步 `sqlite3` |
 | 表数量 | 见 `_meta.json`（全部含 `space_id`） |
-| Schema 版本 | `schema_migrations` 为事实源，`PRAGMA user_version` 同步镜像；当前版本 `v3` |
+| Schema 版本 | `schema_migrations` 为事实源，`PRAGMA user_version` 同步镜像；当前版本 `v6` |
 | 空间迁移 | `SPACE_TABLES` 统一补列/建索引；`cron_run_history` DDL 原生含 `space_id` |
 | 时间戳 | 毫秒级 Unix 时间戳 `int(time.time() * 1000)`；例外：`obsidian_vaults` 的 DDL 默认值是秒级 |
 | 文件产物 | `data/papers/<space_id>/pdfs/`、`data/memory/<space_id>.md`、`data/.swanlab/config.json`（全局） |
@@ -205,10 +205,11 @@ CREATE INDEX IF NOT EXISTS idx_<table>_space ON <table>(space_id);
 
 **`rag_documents`** — `(space_id,id)` 复合主键；源内文件元数据、全文哈希、
 `file_mtime_ns`、`index_signature`、页数、字符数、切片数与 `generation_id`。
-本地扫描用大小 + 纳秒修改时间 + 切片器签名快速判定未变化文件；时间戳变化时再以全文哈希确认。
+本地扫描用大小 + 纳秒修改时间 + 切片器签名快速判定未变化文件；时间戳变化时再以正文与来源映射的联合哈希确认，避免页标签/布局变化时沿用旧定位。
 
 **`rag_chunks`** — `(space_id,id)` 复合主键；正文、页码/字符区间、token 估算、
 `chunk_hash`、可选向量 JSON、`embedding_profile_id` 与 `generation_id`。
+新增可空 `provenance TEXT`（JSON）：章节层级与识别依据、PDF 页标签、原页字符区间、文本行坐标，以及切片正文到原页的映射。版面分区扩展仍写入此 JSON：区域类型/图题/区域框、置信状态与页眉页脚排除记录，无新增列。原有字符区间仍对应抽取/重建全文；正文流和图示流可重排且原页位置不连续，页码应从逐段 sourceSpans 计算；旧切片元数据为空且可继续使用。
 
 **`rag_embedding_cache`** — `(space_id,profile_id,chunk_hash)` 复合主键；保存完全相同切片在
 不可变 embedding profile 下的向量。缓存只用于派生数据复用，删除后可由真源重建。
@@ -220,8 +221,21 @@ dims / normalized / query instruction；不同 profile 的向量禁止相互计�
 `generation_id`、`phase`、`checkpoint` 记录文件级/向量批次级断点，job lease 负责故障接管，
 全局 writer lease 保证多进程仅一个索引写者。
 
-**`rag_chunks_fts` / `rag_vec_meta` / `rag_vec`** — FTS5 稀疏候选和可选 sqlite-vec
-派生索引。FTS 与主表同事务显式维护；查询 JOIN 活动主表，因此历史代与孤儿不可见。
+**`rag_chunks_fts`** — FTS5 稀疏候选，FTS 与主表同事务显式维护；查询 JOIN 活动主表，历史代与孤儿不可见。
+
+**`rag_faiss_state` / `rag_faiss_changes`** — v6 引入。以 space/source/generation/profile 为键，
+保存当前 revision、快照 revision/path 和日志截断位置；变更日志记录 chunk_id。
+触发器覆盖向量新增、修改、删除，更新前后作用域都失效。查询从同一个 WAL 读快照读取
+版本与当前向量，重复变更按 ID 合并，避免部分提交。FAISS 文件是可重建派生数据，
+不替代 rag_chunks 的正文、embedding、provenance。旧 vec 虚表与元表在升级时退役。
+
+v5 为 `rag_chunks` 增加待嵌入行的部分索引，避免每批重新遍历已经嵌入的行；
+不重写切片或 FTS 内容。FTS 继续采用原有集合删除；定位方式的优化须验证整体维护成本。
+
+本地索引的切片向量、复用缓存与 FAISS 变更日志在同一批次事务维护；进度以增量计数更新，
+每 5 秒最多保存一次展示断点，启动/激活时再核对持久化统计。取消后暂存代保持不可见，
+由下次索引分批清理；清理按批耗时让步 50ms–1s，嵌入批次之间让步 50ms。
+本地模型默认最多 4 个 CPU 推理线程，可通过 `RAG_CPU_THREADS` 调整，重启后生效。
 
 ---
 

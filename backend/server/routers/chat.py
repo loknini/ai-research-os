@@ -198,14 +198,21 @@ async def chat_completions(req: ChatRequest, space_id: str = Depends(get_space_i
             question = _last_user_message(req)
             if question:
                 try:
-                    hits, mode, _, _ = await rag_service.retrieve(
+                    retrieval = await rag_service.retrieve_details(
                         space_id, question, top_k=5, source_ids=req.rag_source_ids)
+                    hits, mode = retrieval["hits"], retrieval["mode"]
                 except Exception:  # noqa: BLE001 - RAG 检索失败不应阻断正常对话
+                    logger.exception("chat.retrieval_failed")
                     hits, mode = [], "error"
+                    retrieval = {"question": question, "hits": [], "mode": mode,
+                                 "topK": 5, "sourceIds": req.rag_source_ids,
+                                 "elapsedMs": 0, "embedAvailable": False,
+                                 "denseBackend": "none", "reason": "检索失败，请检查索引状态"}
+                yield f"data: {json.dumps({'type': 'rag_retrieval', 'retrieval': retrieval}, ensure_ascii=False)}\n\n"
                 rag_mode = mode
                 if hits:
                     parts = [
-                        f"[{h['rank']}] (来源: {h.get('title') or h['fileName']} 第{h['pageStart']}页"
+                        f"[{h['rank']}] (来源: {rag_service.source_label(h)}"
                         f"{' ' + h['url'] if h.get('url') else ''})\n{h['content']}"
                         for h in hits
                     ]
@@ -228,6 +235,8 @@ async def chat_completions(req: ChatRequest, space_id: str = Depends(get_space_i
                         "fileType": h["fileType"],
                         "pageStart": h["pageStart"],
                         "pageEnd": h["pageEnd"],
+                        "docId": h.get("docId"),
+                        "provenance": h.get("provenance"),
                         "snippet": h["content"],
                         "score": h["score"],
                         "url": h.get("url"),

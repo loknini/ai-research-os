@@ -1,3 +1,7 @@
+import { RagDocumentBrowser } from './components/RagDocumentBrowser'
+import { RagRetrievalTester } from './components/RagRetrievalTester'
+import { RagQualitySettings } from './components/RagQualitySettings'
+import type { RagQueue } from '@/types/rag'
 import { apiRequest } from '@/services/api'
 import { useState, useCallback, useEffect } from 'react'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
@@ -11,7 +15,6 @@ import {
   Trash2,
   Loader2,
   Database,
-  FileText,
   AlertCircle,
   CheckCircle2,
   KeyRound,
@@ -36,21 +39,10 @@ interface RagSource {
   error: string | null
   createdAt: number
   updatedAt: number
+  queue?: RagQueue
 }
 
 const KIND_LABELS: Record<string, string> = { local: '本地', paper: '论文库', web: '网页' }
-
-interface RagDoc {
-  id: string
-  sourceId: string
-  fileName: string
-  filePath: string
-  fileType: string
-  fileSize: number
-  pageCount: number
-  charCount: number
-  chunkCount: number
-}
 
 interface RagStats {
   sourceCount: number
@@ -84,14 +76,13 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
 
 /**
  * RAG 文档检索的设置面板：负责「索引源」的录入、索引、重建、删除与文档浏览。
- * 问答检索本身不在本面板（已接入 Chat Hub 的「文档检索」开关）。
+ * 本面板提供独立检索测试；带回答的检索接入 Chat Hub 的「知识增强」开关。
  */
 export default function RagSettingsManager() {
   // ---- 能力 & 列表 ----
   const [caps, setCaps] = useState<Capabilities | null>(null)
   const [sources, setSources] = useState<RagSource[]>([])
   const [stats, setStats] = useState<RagStats | null>(null)
-  const [docsBySource, setDocsBySource] = useState<Record<string, RagDoc[]>>({})
 
   // ---- 索引表单 ----
   const [pathsText, setPathsText] = useState('')
@@ -100,7 +91,7 @@ export default function RagSettingsManager() {
   const [indexing, setIndexing] = useState(false)
 
   const [expandedSource, setExpandedSource] = useState<string | null>(null)
-  const isPolling = sources.some((s) => s.status === 'indexing')
+  const isPolling = sources.some((s) => s.status === 'indexing' || Boolean(s.queue?.pending || s.queue?.running))
 
   // ---------- 拉取能力 / 源列表 ----------
   const loadCapabilities = useCallback(async () => {
@@ -126,18 +117,6 @@ export default function RagSettingsManager() {
     }
   }, [])
 
-  const loadDocs = useCallback(async (sourceId: string) => {
-    try {
-      const r = await apiRequest(`/api/rag/documents?sourceId=${encodeURIComponent(sourceId)}`)
-      const j = await r.json()
-      if (j.success) {
-        setDocsBySource((prev) => ({ ...prev, [sourceId]: j.documents || [] }))
-      }
-    } catch {
-      /* ignore */
-    }
-  }, [])
-
   useEffect(() => {
     loadCapabilities()
     loadSources()
@@ -151,11 +130,6 @@ export default function RagSettingsManager() {
     }, 2000)
     return () => clearInterval(t)
   }, [isPolling, loadSources])
-
-  // 展开源时加载文档
-  useEffect(() => {
-    if (expandedSource) loadDocs(expandedSource)
-  }, [expandedSource, loadDocs])
 
   // ---------- 提交索引 ----------
   const submitIndex = useCallback(async () => {
@@ -270,11 +244,6 @@ export default function RagSettingsManager() {
         const j = await r.json()
         if (j.success) {
           toast({ title: '已删除索引源', variant: 'success' })
-          setDocsBySource((prev) => {
-            const n = { ...prev }
-            delete n[sourceId]
-            return n
-          })
           if (expandedSource === sourceId) setExpandedSource(null)
           await loadSources()
         } else toast({ title: j.message || '删除失败', variant: 'error' })
@@ -284,12 +253,6 @@ export default function RagSettingsManager() {
     },
     [loadSources, expandedSource]
   )
-
-  const formatSize = (bytes: number) => {
-    if (bytes < 1024) return `${bytes} B`
-    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-    return `${(bytes / 1024 / 1024).toFixed(1)} MB`
-  }
 
   return (
     <div className="space-y-6">
@@ -317,9 +280,9 @@ export default function RagSettingsManager() {
             <Badge variant="secondary" className="bg-yellow-500/10 text-yellow-600">PDF 需 pip install PyMuPDF</Badge>
           )}
           {caps.vectorBackend === 'faiss' ? (
-            <Badge variant="secondary" className="bg-purple-500/10 text-purple-600">向量加速 FAISS</Badge>
+            <Badge variant="secondary" className="bg-purple-500/10 text-purple-600">向量检索 FAISS CPU</Badge>
           ) : (
-            <Badge variant="secondary" className="bg-gray-500/10 text-gray-600">向量暴力检索{caps.faissAvailable ? '（已装 FAISS，需 VECTOR_BACKEND=faiss 启用）' : ''}</Badge>
+            <Badge variant="secondary" className="bg-gray-500/10 text-gray-600">分页向量扫描</Badge>
           )}
         </div>
       )}
@@ -334,7 +297,7 @@ export default function RagSettingsManager() {
             <div>
               <CardTitle>索引源</CardTitle>
               <CardDescription>
-                填写一个或多个目标路径（文件或目录，每行一个），系统将自动抓取并切片索引；配置好后在 Chat 中开启「文档检索」即可基于这些文档问答。
+                填写一个或多个目标路径（文件或目录，每行一个），系统将自动抓取并切片索引；配置好后在 Chat 中开启「知识增强」即可基于这些文档问答。
               </CardDescription>
             </div>
           </div>
@@ -418,6 +381,9 @@ export default function RagSettingsManager() {
         </CardContent>
       </Card>
 
+      <RagQualitySettings />
+      <RagRetrievalTester sources={sources} />
+
       {/* 统计 */}
       {stats && (
         <div className="grid grid-cols-4 gap-3">
@@ -487,6 +453,28 @@ export default function RagSettingsManager() {
                             <span className="ml-2 text-red-600">· {src.error}</span>
                           )}
                         </div>
+                        {src.queue && (
+                          <div className="mt-2 space-y-1 text-xs text-muted-foreground">
+                            <p>排队 {src.queue.pending} 项 · 执行中 {src.queue.running} 项（手动任务优先于待执行的自动论文索引）</p>
+                            {src.queue.latestJob && (
+                              <>
+                                <p>最近任务：{({ queued: '排队', discovering: '扫描文件', extracting: '解析与切片', pipeline: '解析与嵌入并行', embedding: '生成向量', activating: '激活索引', done: '完成', failed: '失败', cancelled: '已取消' } as Record<string, string>)[src.queue.latestJob.phase] || src.queue.latestJob.phase}
+                                  {src.queue.latestJob.checkpoint.totalFiles != null && ` · 已解析 ${src.queue.latestJob.checkpoint.processedFiles ?? 0}/${src.queue.latestJob.checkpoint.totalFiles} 文件`}
+                                  {src.queue.latestJob.checkpoint.totalChunks != null && ` · 已嵌入 ${src.queue.latestJob.checkpoint.embeddedChunks ?? 0}/${src.queue.latestJob.checkpoint.totalChunks} 片${src.queue.latestJob.phase === 'pipeline' ? '（当前已发现）' : ''}`}
+                                </p>
+                                {src.queue.latestJob.error && <p className="text-destructive">{src.queue.latestJob.error}</p>}
+                                {!!src.queue.latestJob.checkpoint.skippedPaths?.length && (
+                                  <details>
+                                    <summary className="cursor-pointer">跳过 {src.queue.latestJob.checkpoint.skippedPaths.length} 个文件（未解析或不支持）</summary>
+                                    <ul className="mt-1 max-h-40 overflow-auto break-all">
+                                      {src.queue.latestJob.checkpoint.skippedPaths.map((path) => <li key={path}>{path}</li>)}
+                                    </ul>
+                                  </details>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
                         {/* 索引进度条：indexing 时按 2s 轮询推进，替代干转圈 */}
                         {src.status === 'indexing' && (
                           <div className="mt-2">
@@ -505,7 +493,7 @@ export default function RagSettingsManager() {
                         )}
                       </div>
                       <div className="flex items-center gap-1 shrink-0">
-                        {src.status === 'indexing' ? (
+                        {(src.status === 'indexing' || Boolean(src.queue?.pending || src.queue?.running)) ? (
                           <Button variant="ghost" size="sm" onClick={() => cancelIndex(src.id)}>
                             取消
                           </Button>
@@ -535,22 +523,12 @@ export default function RagSettingsManager() {
                       className="mt-2 text-xs text-muted-foreground hover:text-foreground"
                       onClick={() => setExpandedSource((v) => (v === src.id ? null : src.id))}
                     >
-                      {expandedSource === src.id ? '收起文档' : `查看文档（${src.docCount}）`}
+                      {expandedSource === src.id ? '收起文档' : `查看文档与切片（${src.docCount}）`}
                     </button>
-                    {expandedSource === src.id && docsBySource[src.id] && (
-                      <div className="mt-2 max-h-48 overflow-y-auto rounded-md border border-border p-2 scrollbar-hide">
-                        <div className="space-y-1.5">
-                          {(docsBySource[src.id] || []).map((d) => (
-                            <div key={d.id} className="flex items-center gap-2 text-sm">
-                              <FileText className="w-3.5 h-3.5 shrink-0 text-muted-foreground" />
-                              <span className="truncate flex-1">{d.fileName}</span>
-                              <span className="text-xs text-muted-foreground shrink-0">
-                                {d.pageCount}页 · {formatSize(d.fileSize)} · {d.chunkCount}片
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
+                    {expandedSource === src.id && (
+                      <RagDocumentBrowser sourceId={src.id}
+                        buildingAvailable={Boolean(src.queue?.running && src.queue.latestJob?.generationId)}
+                        updatedAt={src.queue?.latestJob?.updatedAt} />
                     )}
                   </div>
                 )
@@ -562,7 +540,7 @@ export default function RagSettingsManager() {
 
       <p className="text-xs text-muted-foreground flex items-center gap-1">
         <CheckCircle2 className="w-3.5 h-3.5" />
-        问答检索请在 Chat Hub 中开启「文档检索」开关，回答会带 [n] 引用并溯源到这里的文档。
+        问答检索请在 Chat Hub 中开启「知识增强」，可在消息下方查看本次检索详情与引用片段。
       </p>
     </div>
   )

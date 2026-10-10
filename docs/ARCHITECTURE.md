@@ -46,15 +46,22 @@
 **RAG 2.1**：local / paper / web 统一写入 `rag_index_jobs`；各 Worker 先竞争
 `rag_worker_lease(index-writer)`，全局仅一个索引写者。local 重建写入新
 `generation_id`，完成后单事务切换 `active_generation_id`，失败或取消时旧代仍可检索。
-检索先从全量 FTS5 与 sqlite-vec 取候选；无 sqlite-vec 时按 rowid 分页扫描完整活动语料，
-只保留有界 top-k heap，不再截断前 3000 条。嵌入由不可变 profile
-（provider/model/revision/dims/normalization/query instruction）隔离，不兼容时只走 sparse。
-`sqlite-vec` 是默认安装的本地轻量加速层，但不是正确性单点：启动脚本会实际加载扩展做冒烟检查，
-运行时若扩展未就绪仍回退 FTS5 + 流式余弦全语料召回。
+检索从完整活动语料的 FTS5 与常驻 FAISS CPU 取候选，经 RRF 融合后精排。
+FAISS 使用 IndexIDMap2(IndexFlatL2)，按 space/source/generation/profile 分开，
+先选择来源索引，再合并各索引的 top-k；平方 L2 开平方后换算展示分，质量门槛仍使用真实余弦。
+SQLite rag_chunks 是向量真源；触发器在主表同一事务记录变更和 revision。
+每个 worker 在查询前刷新自己的缓存，按 LRU 限制常驻内存；缺失/损坏快照从原始向量恢复，
+索引异常明确降级为流式余弦（有界内存，但扫描耗时随语料增长）。
+关键词兜底分页仅取 ID/正文，不读取向量 JSON 或溯源；模型兼容检查使用向量作用域部分索引。
+只有全局 writer lease 持有者发布不可变快照：索引、ID 映射与校验 manifest 完成落盘后才提交
+DB 指针，并安全截断日志。旧缓存落后于 log_floor 时读取最新快照；本地新代先完成快照再激活，
+取消时新代不可见，paper/web 用增量日志同步。后台空闲时最多每 30 秒检查一次快照；
+无变更不写文件，不再每个 embedding 批次写第二份向量投影。
+
 
 RAG 的 local 索引任务持久化固定 `generation_id`、阶段与检查点；进程重启后跳过已原子落库的文件，
 并从未完成的 embedding 批次继续。后续扫描按文件大小、纳秒 mtime、全文哈希与切片器签名复用
-旧代文档；切片优先尊重 Markdown 标题和段落边界，并按估算 token 预算控制大小。同一不可变
+旧代文档；PDF 在独立解析进程内按文字/图形坐标分区，正文按栏位重建，图题/图内标签和旁注分别切片，页边排除记录与逐段来源映射写入 provenance；证据充分时才连接跨页正文。切片优先尊重 Markdown 标题和段落边界，并按估算 token 预算控制大小。同一不可变
 embedding profile 下以 `chunk_hash` 复用向量缓存，无变化重扫不会重新解析或向量化。
 
 ## 4. 关键决策

@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends
 
 from ..core.admin_access import require_admin
 from ..services import settings as settings_service
+from ..services import rag_settings
 
 router = APIRouter(
     prefix="/api/settings",
@@ -10,6 +11,8 @@ router = APIRouter(
     dependencies=[Depends(require_admin)],
 )
 
+router.add_api_route("/rag", rag_settings.get_rag_settings, methods=["GET"])
+router.add_api_route("/rag", rag_settings.save_rag_settings, methods=["POST"])
 router.add_api_route("/llm", settings_service.get_llm_settings, methods=["GET"])
 router.add_api_route("/llm", settings_service.save_llm_settings, methods=["POST"])
 router.add_api_route(

@@ -1,3 +1,4 @@
+import type { RagRetrieval } from '@/types/rag'
 import { apiRequest, openEventStream } from '@/services/api'
 import { Conversation, Message, ToolResult, RagSource, TokenUsage } from '../types'
 
@@ -27,7 +28,8 @@ const streamChatCompletion = async (
   rag?: { enabled: boolean; sourceIds?: string[] },
   onRagSources?: (sources: RagSource[], mode: string) => void,
   onRetrieving?: () => void,
-  onUsage?: (usage: TokenUsage) => void
+  onUsage?: (usage: TokenUsage) => void,
+  onRagRetrieval?: (retrieval: RagRetrieval) => void
 ): Promise<void> => {
   // 从后端 result payload 中提取可读摘要（优先 error，其次 message，再截断 results）
   const summarizeToolResult = (tool: string, raw: any): string => {
@@ -141,6 +143,11 @@ const streamChatCompletion = async (
                   limit: parsed.limit,
                   compressed: !!parsed.compressed,
                 })
+              }
+              break
+            case 'rag_retrieval':
+              if (parsed.retrieval && Array.isArray(parsed.retrieval.hits)) {
+                onRagRetrieval?.(parsed.retrieval as RagRetrieval)
               }
               break
             case 'rag_sources':

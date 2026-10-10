@@ -9,8 +9,8 @@
   （与 chat 共用同一 LLM 配置）。嵌入失败时**自动降级**为关键词/BM25 检索。
 * **切片**：递归字符切分（按段落/句/词逐级回退），记录字符区间与页码；
   论文/网页支持 overlap（默认 local 无 overlap 保持兼容）。
-* **混合检索 P0**：dense 余弦（``vector_index``，FAISS 可选加速）+
-  sparse（FTS5 BM25 命中 + 词频兜底）经 RRF 融合排序。
+* **混合检索**：dense（FAISS 常驻索引优先，失败回退分页余弦计算）+
+  sparse（FTS5 BM25 命中 + 词频兜底）经 RRF 融合，再清洗、去重、精排与门槛过滤。
 * **空间隔离**：所有读写均经 ``scripts/database.py`` 并按 ``space_id`` 过滤。
 * **三类源**：local（用户填路径递归）/ paper（论文库系统源 ``__papers__``）/
   web（粘贴 URL 系统源 ``__web__``）。
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import html as _html
 import heapq
 import logging
@@ -28,6 +29,7 @@ import re
 import ipaddress
 import socket
 import threading
+import time
 import urllib.parse
 import urllib.error
 import urllib.request
@@ -39,6 +41,12 @@ from typing import Any, Dict, List, Optional, Tuple
 from .. import db
 from ..llm import llm_client
 from . import vector_index as _vindex
+from .cleaning import CLEANING_VERSION, clean_pages
+from .quality import refine_candidates
+from .provenance import (VERSION as PROVENANCE_VERSION, read_pdf_page, reconstruct_pdf,
+                         text_provenance, chunk_provenance, source_label)
+from .layout import VERSION as LAYOUT_VERSION
+from ..services.rag_settings import effective_quality_settings
 
 logger = logging.getLogger(__name__)
 
@@ -64,13 +72,12 @@ _MAX_FILE_SIZE = 50 * 1024 * 1024
 # 切片参数
 _CHUNK_SIZE = 1000          # 每个切片的目标字符数
 _CHUNK_SEPARATORS = ["\n\n", "\n", "。", "！", "？", "；", ";", ".", " ", ""]
-# 每次嵌入请求的批量大小：API 保持 16（对远端礼貌），本地 CPU 推理提到 64
-# （摊薄 Python 来回开销、吃满多核；32GB 机器实测安全）。
+# 每次嵌入请求的批量大小：API 16 / 本地 CPU 8，限制本地峰值内存。
 _LOCAL_CHUNK_TARGET_TOKENS = 350
 _LOCAL_CHUNK_OVERLAP_TOKENS = 48
-_LOCAL_INDEX_SIGNATURE = "local-struct-v2:t350:o48"
+_LOCAL_INDEX_SIGNATURE = "local-layout-v5:t350:o48:clean-v1:" + PROVENANCE_VERSION + ":" + LAYOUT_VERSION
 _EMBED_BATCH_API = 16
-_EMBED_BATCH_LOCAL = 64
+_EMBED_BATCH_LOCAL = 8
 _EMBED_BATCH = 16  # 兼容旧引用；新代码按 provider 选择上面两者
 
 
@@ -202,10 +209,10 @@ def _build_page_layout(page_texts: List[Tuple[int, str]]) -> Tuple[str, List[Tup
     return "".join(parts), bounds
 
 
-def extract_document(fp: Path) -> Dict[str, Any]:
+def extract_document(fp: Path, *, cleaning_enabled: Optional[bool] = None) -> Dict[str, Any]:
     """抽取单个文档为逐页文本 + 元数据。
 
-    返回 dict: {full_text, page_boundaries, file_type, file_size, page_count, char_count}
+    返回逐页边界、重建全文、文件元数据及 provenance（章节与原文位置映射）。
     """
     file_size = fp.stat().st_size
     ext = fp.suffix.lower()
@@ -216,27 +223,52 @@ def extract_document(fp: Path) -> Dict[str, Any]:
         with _suppress_native_stderr():
             doc = pymupdf.open(str(fp))
             try:
+                records = []
+                outline = doc.get_toc()
                 page_texts: List[Tuple[int, str]] = []
                 for i, page in enumerate(doc):
                     try:
-                        txt = page.get_text("text") or ""
-                    except Exception:  # noqa: BLE001
-                        txt = ""
-                    page_texts.append((i + 1, txt))
+                        record = read_pdf_page(page)
+                    except Exception as exc:  # malformed layout: keep any readable plain text
+                        logger.warning("rag.page_layout_fallback page=%s error=%s", i + 1, exc)
+                        try:
+                            raw = page.get_text("text") or ""
+                        except Exception:
+                            raw = ""
+                        record = {"page": i + 1, "raw": raw, "lines": [], "pageLabel": None,
+                                  "pageWidth": 0, "pageHeight": 0, "rotation": 0}
+                    records.append(record)
+                    page_texts.append((i + 1, record["raw"]))
             finally:
                 doc.close()
     else:
         txt = _read_text_file(fp)
         page_texts = [(1, txt)]
 
+    cleaning = {"removedCount": 0, "removedLines": [], "version": "raw"}
+    if cleaning_enabled is None:
+        cleaning_enabled = effective_quality_settings()["cleaningEnabled"]
+    if cleaning_enabled:
+        # PDF object order does not identify page margins. Geometry handles
+        # them during reconstruction; this pass masks only confirmed promotions.
+        cleaning = clean_pages(page_texts, clean_margins=ext != ".pdf")
+        page_texts = cleaning["pages"]
     full_text, bounds = _build_page_layout(page_texts)
+    if ext == ".pdf":
+        reconstructed = reconstruct_pdf(records, page_texts, outline, clean_margins=cleaning_enabled)
+        full_text, bounds = reconstructed["full_text"], reconstructed["page_boundaries"]
+        provenance = reconstructed["provenance"]
+    else:
+        provenance = text_provenance(full_text, markdown=ext in (".md", ".markdown"))
     return {
+        "provenance": provenance,
         "full_text": full_text,
         "page_boundaries": bounds,
         "file_type": _ext_type(fp),
         "file_size": file_size,
         "page_count": len(page_texts),
         "char_count": len(full_text),
+        "cleaning": {key: value for key, value in cleaning.items() if key != "pages"},
     }
 
 
@@ -309,19 +341,28 @@ def _pages_for_range(bounds: List[Tuple[int, int, int]], s: int, e: int) -> Tupl
 
 def chunk_document(full_text: str, bounds: List[Tuple[int, int, int]],
                    chunk_size: int = _CHUNK_SIZE, overlap: int = 0,
-                   prefix: str = "") -> List[Dict[str, Any]]:
+                   prefix: str = "", provenance: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     """把全文切成带页码映射的切片列表。
 
     * ``overlap``：相邻切片字符重叠数（local 默认 0 保持兼容；paper 150 / web 120）。
     * ``prefix``：块前缀（如 ``[标题|节名]``），增强检索召回，不计入页码映射。
     """
-    spans = _split_span(full_text, 0, len(full_text), chunk_size, _CHUNK_SEPARATORS)
+    if effective_quality_settings()["cleaningEnabled"]:
+        full_text = clean_pages([(1, full_text)])["pages"][0][1]
+    section_bounds = sorted(set([0, len(full_text), *(
+        h["start"] for h in (provenance or {}).get("headings", [])),
+        *(provenance or {}).get("chunkBoundaries", [])]))
+    spans = []
+    for section_start, section_end in zip(section_bounds, section_bounds[1:]):
+        spans.extend(_split_span(full_text, section_start, section_end, chunk_size, _CHUNK_SEPARATORS))
     if overlap and len(spans) > 1:
         overlap = max(0, min(overlap, chunk_size // 2))
         expanded: List[Tuple[int, int]] = []
         for i, (s, e) in enumerate(spans):
             ns = max(0, s - (overlap // 2 if i > 0 else 0))
             ne = min(len(full_text), e + (overlap // 2 if i < len(spans) - 1 else 0))
+            ns = max(ns, max(b for b in section_bounds if b <= s))
+            ne = min(ne, min(b for b in section_bounds if b >= e))
             # 与上一块去重合并边界（避免完全覆盖）
             if expanded and ns < expanded[-1][1]:
                 ns = max(ns, expanded[-1][1] - overlap)
@@ -330,14 +371,21 @@ def chunk_document(full_text: str, bounds: List[Tuple[int, int, int]],
     chunks: List[Dict[str, Any]] = []
     for (s, e) in spans:
         ps, pe = _pages_for_range(bounds, s, e)
+        metadata = chunk_provenance(provenance, s, e, prefix_length=len(prefix))
+        pages = [span["page"] for span in (metadata or {}).get("sourceSpans", [])]
+        if pages:
+            ps, pe = min(pages), max(pages)
         body = full_text[s:e]
         content = f"{prefix}{body}" if prefix else body
+        if not body.strip():
+            continue
         chunks.append({
             "content": content,
             "char_start": s,
             "char_end": e,
             "page_start": ps,
             "page_end": pe,
+            "provenance": metadata,
         })
     return chunks
 
@@ -375,9 +423,11 @@ def _structured_spans(
     *,
     target_tokens: int = _LOCAL_CHUNK_TARGET_TOKENS,
     overlap_tokens: int = _LOCAL_CHUNK_OVERLAP_TOKENS,
+    section_starts: Optional[List[int]] = None,
 ) -> List[Tuple[int, int]]:
     """先按 Markdown 章节分割，再在 token 预算内按段落或句子细分。"""
-    headings = [match.start() for match in re.finditer(r"(?m)^#{1,6}[ \t]+\S", text)]
+    headings = section_starts if section_starts is not None else [
+        h["start"] for h in text_provenance(text, markdown=True)["headings"]]
     section_bounds = sorted(set([0, *headings, len(text)]))
     spans: List[Tuple[int, int]] = []
     for section_index in range(len(section_bounds) - 1):
@@ -412,17 +462,27 @@ def _structured_spans(
 def chunk_local_document(
     full_text: str,
     bounds: List[Tuple[int, int, int]],
+    *, provenance: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """按 token 预算切分本地文档，并保留 Markdown 标题边界。"""
+    """按 token 预算切分本地文档，保留章节边界与原文位置映射。"""
+    if effective_quality_settings()["cleaningEnabled"]:
+        full_text = clean_pages([(1, full_text)])["pages"][0][1]
     chunks: List[Dict[str, Any]] = []
-    for start, end in _structured_spans(full_text):
+    section_starts = ([h["start"] for h in provenance["headings"]]
+                      + provenance.get("chunkBoundaries", [])) if provenance else None
+    for start, end in _structured_spans(full_text, section_starts=section_starts):
         page_start, page_end = _pages_for_range(bounds, start, end)
+        metadata = chunk_provenance(provenance, start, end)
+        pages = [span["page"] for span in (metadata or {}).get("sourceSpans", [])]
+        if pages:
+            page_start, page_end = min(pages), max(pages)
         chunks.append({
             "content": full_text[start:end],
             "char_start": start,
             "char_end": end,
             "page_start": page_start,
             "page_end": page_end,
+            "provenance": metadata,
         })
     return chunks
 
@@ -457,7 +517,7 @@ async def _embed_texts(texts: List[str], model: Optional[str] = None,
 
     一个调用固定使用同一 provider/model/revision；失败直接返回 None，由调用方
     降级稀疏检索，绝不把不同模型的向量混进同一索引。
-    批量按 provider 切分（API 16 / 本地 64）；``on_batch(done, total)`` 每批
+    批量按 provider 切分（API 16 / 本地 8）；``on_batch(done, total)`` 每批
     回调一次（可为同步函数或协程；异常内部吞掉不阻断）。
     """
     if not texts:
@@ -517,6 +577,13 @@ def _current_embedding_spec() -> Optional[Dict[str, Any]]:
             except Exception:
                 revision = ""
         instruction = (eff.get("embedQueryInstruction") or "").strip()
+        from .local_embed import local_embedding_options, effective_local_query_instruction
+        options = local_embedding_options(model, configured_revision)
+        instruction = effective_local_query_instruction(options, instruction)
+        # Persist the inference recipe in compatibility checks and cache keys.
+        # Leave Qwen profile identities stable; reject old BGE last-token vectors.
+        if options["pipeline_revision"]:
+            revision += ":pipeline:" + options["pipeline_revision"]
     else:
         if not llm_client.configured:
             return None
@@ -759,6 +826,11 @@ def _embedding_profile_matches_spec(
     ])
 
 
+def _embed_index_batch_blocking(texts, spec):
+    """Run CPU/API inference off the coordinator loop so parsing can continue."""
+    return asyncio.run(_embed_texts(texts, spec=spec))
+
+
 async def index_source(
     source_id: str,
     space_id: str,
@@ -769,11 +841,19 @@ async def index_source(
     job_id: Optional[str] = None,
     generation_id: Optional[str] = None,
     checkpoint: Optional[Dict[str, Any]] = None,
+    writer_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """构建尚不可见的索引代，并支持文件级和批次级崩溃恢复。"""
     generation_id = generation_id or uuid.uuid4().hex
+    index_signature = _LOCAL_INDEX_SIGNATURE + ("" if effective_quality_settings()["cleaningEnabled"] else ":raw")
     checkpoint_data: Dict[str, Any] = dict(checkpoint or {})
     skipped_paths = set(checkpoint_data.get("skippedPaths") or [])
+
+    async def cancelled_result() -> Dict[str, Any]:
+        await db.database.update_rag_source(source_id, space_id, status="cancelled")
+        logger.info("rag.index_cancelled source_id=%s cleanup=deferred", source_id[:8])
+        return {"status": "cancelled", "doc_count": 0, "chunk_count": 0,
+                "cleanup_deferred": True}
 
     async def save_checkpoint(phase: str, **values: Any) -> None:
         checkpoint_data.update(values)
@@ -785,6 +865,11 @@ async def index_source(
     state = await db.database.get_rag_generation_state(
         source_id, space_id, generation_id)
     is_resume = bool(state["documentCount"] or state["chunkCount"])
+    if any(signature != index_signature for signature in state.get("indexSignatures", [])):
+        error = "切片规则已更新，旧断点无法续跑，请重新索引"
+        await db.database.update_rag_source(source_id, space_id, status="failed", error=error)
+        return {"status": "failed", "doc_count": state["documentCount"],
+                "chunk_count": state["chunkCount"], "error": error}
     previous = await db.database.get_rag_source(source_id, space_id)
     previous_generation = (previous or {}).get("activeGenerationId")
     active_manifest = await db.database.get_active_rag_document_manifest(
@@ -796,13 +881,17 @@ async def index_source(
             previous["embeddingProfileId"])
     preserve_active_embeddings = _embedding_profile_matches_spec(
         previous_profile, embed_spec)
-    if not is_resume and previous_generation:
-        # 保留当前活动代，并清理更早且已废弃的暂存数据。
+    if not is_resume:
+        # Preserve the active generation (including legacy NULL), clean stale staging.
+        # Cancellation leaves staging invisible; cleanup yields between bounded batches.
         try:
             await db.database.clear_rag_generation(
-                source_id, space_id, previous_generation, keep=True)
+                source_id, space_id, previous_generation or generation_id, keep=True,
+                preserve_legacy=not bool(previous_generation), cancel_event=cancel_event)
         except Exception as exc:  # noqa: BLE001
             logger.exception("rag.deferred_generation_cleanup_failed error=%s", exc)
+    if cancel_event and cancel_event.is_set():
+        return await cancelled_result()
     await db.database.update_rag_source(
         source_id, space_id, status="indexing", error="",
         **({"progress": 0, "total_files": 0} if not is_resume else {}))
@@ -824,125 +913,34 @@ async def index_source(
         "extracting", totalFiles=total, processedFiles=len(completed_paths),
         reusedFiles=reused_files, skippedPaths=sorted(skipped_paths))
 
-    for idx, fp in enumerate(files):
-        normalized_path = str(fp.resolve())
-        if normalized_path in completed_paths or normalized_path in skipped_paths:
-            continue
-        if cancel_event and cancel_event.is_set():
-            await db.database.update_rag_source(source_id, space_id, status="cancelled")
-            await db.database.clear_rag_generation(source_id, space_id, generation_id)
-            return {"status": "cancelled", "doc_count": 0, "chunk_count": 0}
+    from .pipeline import PdfExtractor, BoundedPrefetch, PipelineCancelled, extract_and_chunk
+    cleaning_enabled = effective_quality_settings()["cleaningEnabled"]
+    extraction_done = False
+    visited_files = 0
+    total_chunks, done = int(state["chunkCount"]), int(state["embeddedCount"])
+
+    async def prepare_document(item, *, force=False):
+        _, fp = item
+        normalized = str(fp.resolve())
+        if normalized in completed_paths or normalized in skipped_paths:
+            return None, None
         try:
-            file_stat = fp.stat()
-            if file_stat.st_size > _MAX_FILE_SIZE:
-                skipped_paths.add(normalized_path)
-                continue
-            active_doc = active_manifest.get(normalized_path)
-            fingerprint_matches = bool(
-                active_doc
-                and int(active_doc.get("file_size") or 0) == int(file_stat.st_size)
-                and int(active_doc.get("file_mtime_ns") or 0) == int(file_stat.st_mtime_ns)
-                and active_doc.get("index_signature") == _LOCAL_INDEX_SIGNATURE
-            )
-            if fingerprint_matches:
-                cloned = await db.database.clone_rag_document_generation(
-                    source_id, space_id, active_doc["id"], generation_id,
-                    file_size=file_stat.st_size, file_mtime_ns=file_stat.st_mtime_ns,
-                    preserve_embeddings=preserve_active_embeddings)
-                if cloned:
-                    reused_files += 1
-                    completed_paths.add(normalized_path)
-                    await save_checkpoint(
-                        "extracting", processedFiles=len(completed_paths),
-                        reusedFiles=reused_files, skippedPaths=sorted(skipped_paths))
-                    continue
-            meta = extract_document(fp)
-            document_hash = content_hash(meta["full_text"])
-            content_matches = bool(
-                active_doc
-                and active_doc.get("index_signature") == _LOCAL_INDEX_SIGNATURE
-                and active_doc.get("content_hash") == document_hash
-            )
-            if content_matches:
-                cloned = await db.database.clone_rag_document_generation(
-                    source_id, space_id, active_doc["id"], generation_id,
-                    file_size=file_stat.st_size, file_mtime_ns=file_stat.st_mtime_ns,
-                    preserve_embeddings=preserve_active_embeddings)
-                if cloned:
-                    reused_files += 1
-                    completed_paths.add(normalized_path)
-                    await save_checkpoint(
-                        "extracting", processedFiles=len(completed_paths),
-                        reusedFiles=reused_files, skippedPaths=sorted(skipped_paths))
-                    continue
-        except Exception as exc:  # noqa: BLE001 - 单个文件失败不阻断整体
-            logger.warning("rag.file_skipped path=%s error=%s", fp, exc)
-            skipped_paths.add(normalized_path)
-            continue
-        finally:
-            await db.database.update_rag_source(
-                source_id, space_id, progress=5 + 70 * (idx + 1) // total)
-
-        doc_id = str(uuid.uuid5(
-            uuid.NAMESPACE_URL,
-            f"{space_id}\0{source_id}\0{generation_id}\0{normalized_path}",
-        ))
-        parsed_chunks = chunk_local_document(
-            meta["full_text"], meta["page_boundaries"])
-        chunks: List[Dict[str, Any]] = []
-        for i, ch in enumerate(parsed_chunks):
-            chunks.append({
-                "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{doc_id}\0{i}")),
-                "source_id": source_id,
-                "doc_id": doc_id,
-                "chunk_index": i,
-                "content": ch["content"],
-                "page_start": ch["page_start"],
-                "page_end": ch["page_end"],
-                "char_start": ch["char_start"],
-                "char_end": ch["char_end"],
-                "embedding": None,
-                "generation_id": generation_id,
-                "token_count": _estimate_tokens(ch["content"]),
-                "chunk_hash": hashlib.sha256(
-                    ch["content"].encode("utf-8", errors="ignore")).hexdigest(),
-            })
-        if not chunks:
-            skipped_paths.add(normalized_path)
-            continue
-        stored = await db.database.store_rag_document_chunks({
-            "id": doc_id,
-            "source_id": source_id,
-            "file_path": normalized_path,
-            "file_name": fp.name,
-            "file_type": meta["file_type"],
-            "file_size": meta["file_size"],
-            "page_count": meta["page_count"],
-            "char_count": meta["char_count"],
-            "content_hash": document_hash,
-            "generation_id": generation_id,
-            "file_mtime_ns": file_stat.st_mtime_ns,
-            "index_signature": _LOCAL_INDEX_SIGNATURE,
-        }, chunks, space_id)
-        if not stored:
-            await db.database.update_rag_source(
-                source_id, space_id, status="failed", error=f"切片落库失败: {fp.name}")
-            return {"status": "failed", "doc_count": 0, "chunk_count": 0,
-                    "error": f"切片落库失败: {fp.name}"}
-        completed_paths.add(normalized_path)
-        meta.clear()
-        await save_checkpoint(
-            "extracting", processedFiles=len(completed_paths),
-            reusedFiles=reused_files, skippedPaths=sorted(skipped_paths))
-
-    state = await db.database.get_rag_generation_state(source_id, space_id, generation_id)
-    if state["documentCount"] == 0:
-        await db.database.clear_rag_generation(source_id, space_id, generation_id)
-        await db.database.update_rag_source(
-            source_id, space_id, status="failed",
-            error="所有文件均解析失败（PDF 需安装 PyMuPDF；或文件为空/损坏）")
-        return {"status": "failed", "doc_count": 0, "chunk_count": 0,
-                "error": "所有文件均解析失败"}
+            stat = fp.stat()
+            active = active_manifest.get(normalized)
+            if (stat.st_size > _MAX_FILE_SIZE or (not force and active
+                    and int(active.get("file_size") or 0) == stat.st_size
+                    and int(active.get("file_mtime_ns") or 0) == stat.st_mtime_ns
+                    and active.get("index_signature") == index_signature)):
+                return stat, None
+            if fp.suffix.lower() == ".pdf":
+                parsed = await pdf_reader.parse(fp, cleaning_enabled)
+            else:
+                parsed = await asyncio.to_thread(extract_and_chunk, str(fp))
+            return stat, parsed
+        except PipelineCancelled:
+            raise
+        except Exception as exc:
+            return None, exc
 
     embed_mode = "keyword"
     embed_profile: Optional[Dict[str, Any]] = None
@@ -963,16 +961,45 @@ async def index_source(
         return {"status": "failed", "doc_count": state["documentCount"],
                 "chunk_count": state["chunkCount"], "error": "嵌入配置发生变化"}
 
-    if embed_spec:
-        batch_size = _EMBED_BATCH_LOCAL if embed_spec.get("provider") == "local" else _EMBED_BATCH_API
-        embed_batches = int(checkpoint_data.get("embeddingBatches") or 0)
-        cache_hits = int(checkpoint_data.get("cacheHits") or 0)
-        total_chunks = int(state["chunkCount"])
+    batch_size = _EMBED_BATCH_LOCAL if embed_spec and embed_spec.get("provider") == "local" else _EMBED_BATCH_API
+    embed_batches = int(checkpoint_data.get("embeddingBatches") or 0)
+    cache_hits = int(checkpoint_data.get("cacheHits") or 0)
+    last_checkpoint_at = 0.0
+    last_progress = 5
+    embedding_enabled = bool(embed_spec)
+
+    async def index_progress(force: bool = False) -> None:
+        nonlocal last_checkpoint_at, last_progress
+        now = time.monotonic()
+        if not force and now - last_checkpoint_at < 5.0:
+            return
+        progress = min(95, max(last_progress,
+            5 + 70 * visited_files // total + (20 * done // total_chunks if total_chunks else 0)))
+        if progress != last_progress:
+            await db.database.update_rag_source(source_id, space_id, progress=progress)
+            last_progress = progress
+        phase = ("embedding" if extraction_done else "pipeline") if embedding_enabled else "extracting"
+        await save_checkpoint(
+            phase, processedFiles=len(completed_paths), skippedPaths=sorted(skipped_paths),
+            extractionComplete=extraction_done, prefetchDocuments=2,
+            embeddingBatches=embed_batches, cacheHits=cache_hits,
+            reusedFiles=reused_files, embeddedChunks=done, totalChunks=total_chunks)
+        last_checkpoint_at = now
+
+    async def failed_result(error: str) -> Dict[str, Any]:
+        await db.database.update_rag_source(source_id, space_id, status="failed", error=error)
+        return {"status": "failed", "doc_count": len(completed_paths),
+                "chunk_count": total_chunks, "error": error}
+
+    async def embed_pending():
+        nonlocal embed_profile, state
+        nonlocal embed_batches, cache_hits, total_chunks, done, embedding_enabled
+        if not embedding_enabled:
+            await index_progress(force=True)
+            return None
         while True:
             if cancel_event and cancel_event.is_set():
-                await db.database.update_rag_source(source_id, space_id, status="cancelled")
-                await db.database.clear_rag_generation(source_id, space_id, generation_id)
-                return {"status": "cancelled", "doc_count": 0, "chunk_count": 0}
+                return await cancelled_result()
             pending = await db.database.get_pending_rag_chunks(
                 source_id, space_id, generation_id, batch_size)
             if not pending:
@@ -990,23 +1017,19 @@ async def index_source(
                     cached_written = await db.database.update_rag_chunk_embeddings(
                         space_id, cached_batch, embed_profile["id"])
                     if cached_written != len(cached_batch):
-                        return {"status": "failed", "doc_count": state["documentCount"],
-                                "chunk_count": state["chunkCount"],
-                                "error": "缓存向量断点落库失败"}
+                        return await failed_result("缓存向量断点落库失败")
                     cache_hits += cached_written
+                    done += cached_written
                     cached_ids = {chunk["id"] for chunk in cached_batch}
                     pending = [chunk for chunk in pending if chunk["id"] not in cached_ids]
                 if not pending:
-                    state = await db.database.get_rag_generation_state(
-                        source_id, space_id, generation_id)
-                    done = int(state["embeddedCount"])
-                    await save_checkpoint(
-                        "embedding", embeddingBatches=embed_batches,
-                        cacheHits=cache_hits, reusedFiles=reused_files,
-                        embeddedChunks=done, totalChunks=total_chunks)
+                    await index_progress()
+                    await asyncio.sleep(0.05)
                     continue
-            vectors = await _embed_texts(
-                [chunk["content"] for chunk in pending], spec=embed_spec)
+            vectors = await asyncio.to_thread(
+                _embed_index_batch_blocking, [chunk["content"] for chunk in pending], embed_spec)
+            if cancel_event and cancel_event.is_set():
+                return await cancelled_result()
             if vectors is None or len(vectors) != len(pending):
                 state = await db.database.get_rag_generation_state(
                     source_id, space_id, generation_id)
@@ -1016,10 +1039,12 @@ async def index_source(
                         error="向量化中断；已保存断点，可在配置恢复后重试")
                     return {"status": "failed", "doc_count": state["documentCount"],
                             "chunk_count": state["chunkCount"], "error": "向量化中断"}
+                embedding_enabled = False
                 break
             dims = len(vectors[0]) if vectors else 0
             current_profile = _embedding_profile(embed_spec, dims) if dims else None
             if not current_profile:
+                embedding_enabled = False
                 break
             if embed_profile and embed_profile.get("id") != current_profile["id"]:
                 await db.database.update_rag_source(
@@ -1027,36 +1052,199 @@ async def index_source(
                     error="嵌入配置在索引过程中发生变化，请重新提交索引")
                 return {"status": "failed", "doc_count": state["documentCount"],
                         "chunk_count": state["chunkCount"], "error": "嵌入配置发生变化"}
+            if not embed_profile:
+                await db.database.upsert_rag_embedding_profile(current_profile)
             embed_profile = current_profile
-            await db.database.upsert_rag_embedding_profile(embed_profile)
             batch = [
                 {**chunk, "embedding": vector}
                 for chunk, vector in zip(pending, vectors)
             ]
             written = await db.database.update_rag_chunk_embeddings(
-                space_id, batch, embed_profile["id"])
+                space_id, batch, embed_profile["id"], cache_vectors=True)
             if written != len(batch):
-                return {"status": "failed", "doc_count": state["documentCount"],
-                        "chunk_count": state["chunkCount"], "error": "向量断点落库失败"}
-            await db.database.upsert_cached_rag_embeddings(
-                space_id, embed_profile["id"], batch)
+                return await failed_result("向量断点落库失败")
             embed_batches += 1
-            state = await db.database.get_rag_generation_state(
-                source_id, space_id, generation_id)
-            done = int(state["embeddedCount"])
-            await db.database.update_rag_source(
-                source_id, space_id,
-                progress=75 + 20 * done // total_chunks if total_chunks else 95)
-            await save_checkpoint(
-                "embedding", embeddingBatches=embed_batches,
-                cacheHits=cache_hits, reusedFiles=reused_files,
-                embeddedChunks=done, totalChunks=total_chunks)
+            done += written
+            await index_progress()
             if embed_batches == 1 or embed_batches % 20 == 0 or done >= total_chunks:
                 logger.info(
                     "rag.embedding_progress source_id=%s batch=%s completed=%s total=%s",
                     source_id[:8], embed_batches, done, total_chunks,
                 )
+            await asyncio.sleep(0.05)
+        await index_progress(force=True)
+        return None
 
+    try:
+        async with PdfExtractor(cancel_event) as pdf_reader:
+            async with BoundedPrefetch(enumerate(files), prepare_document, cancel_event) as prefetched:
+                # Start the parser before draining durable pending chunks from a resumed job.
+                if embed_spec:
+                    failure = await embed_pending()
+                    if failure:
+                        return failure
+                async for (idx, fp), (file_stat, prepared) in prefetched:
+                    visited_files = idx + 1
+                    normalized_path = str(fp.resolve())
+                    if normalized_path in completed_paths or normalized_path in skipped_paths:
+                        continue
+                    if cancel_event and cancel_event.is_set():
+                        return await cancelled_result()
+                    try:
+                        if isinstance(prepared, Exception):
+                            raise prepared
+                        if file_stat.st_size > _MAX_FILE_SIZE:
+                            skipped_paths.add(normalized_path)
+                            continue
+                        active_doc = active_manifest.get(normalized_path)
+                        fingerprint_matches = bool(
+                            active_doc
+                            and int(active_doc.get("file_size") or 0) == int(file_stat.st_size)
+                            and int(active_doc.get("file_mtime_ns") or 0) == int(file_stat.st_mtime_ns)
+                            and active_doc.get("index_signature") == index_signature
+                        )
+                        if fingerprint_matches:
+                            cloned = await db.database.clone_rag_document_generation(
+                                source_id, space_id, active_doc["id"], generation_id,
+                                file_size=file_stat.st_size, file_mtime_ns=file_stat.st_mtime_ns,
+                                preserve_embeddings=preserve_active_embeddings)
+                            if cloned:
+                                reused_files += 1
+                                completed_paths.add(normalized_path)
+                                total_chunks += int(active_doc.get("chunk_count") or 0)
+                                if preserve_active_embeddings:
+                                    done += int(active_doc.get("chunk_count") or 0)
+                                state["documentCount"], state["chunkCount"] = len(completed_paths), total_chunks
+                                if embed_spec:
+                                    failure = await embed_pending()
+                                    if failure:
+                                        return failure
+                                else:
+                                    await index_progress(force=True)
+                                continue
+                        if prepared is None:
+                            prepared = await prepare_document((idx, fp), force=True)
+                            file_stat, prepared = prepared
+                            if isinstance(prepared, Exception):
+                                raise prepared
+                        meta, parsed_chunks = prepared
+                        removed = int(meta.get("cleaning", {}).get("removedCount") or 0)
+                        if removed:
+                            checkpoint_data["removedLines"] = int(checkpoint_data.get("removedLines") or 0) + removed
+                            checkpoint_data["cleanedFiles"] = int(checkpoint_data.get("cleanedFiles") or 0) + 1
+                        # Layout, labels and outline may change even when prose is identical.
+                        # Refresh provenance then; unchanged chunk text still reuses cached vectors.
+                        document_hash = content_hash(meta["full_text"] + "\0" + json.dumps(
+                            meta.get("provenance"), ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+                        content_matches = bool(
+                            active_doc
+                            and active_doc.get("index_signature") == index_signature
+                            and active_doc.get("content_hash") == document_hash
+                        )
+                        if content_matches:
+                            cloned = await db.database.clone_rag_document_generation(
+                                source_id, space_id, active_doc["id"], generation_id,
+                                file_size=file_stat.st_size, file_mtime_ns=file_stat.st_mtime_ns,
+                                preserve_embeddings=preserve_active_embeddings)
+                            if cloned:
+                                reused_files += 1
+                                completed_paths.add(normalized_path)
+                                total_chunks += int(active_doc.get("chunk_count") or 0)
+                                if preserve_active_embeddings:
+                                    done += int(active_doc.get("chunk_count") or 0)
+                                state["documentCount"], state["chunkCount"] = len(completed_paths), total_chunks
+                                if embed_spec:
+                                    failure = await embed_pending()
+                                    if failure:
+                                        return failure
+                                else:
+                                    await index_progress(force=True)
+                                continue
+                    except PipelineCancelled:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - 单个文件失败不阻断整体
+                        logger.warning("rag.file_skipped path=%s error=%s", fp, exc)
+                        skipped_paths.add(normalized_path)
+                        continue
+
+                    doc_id = str(uuid.uuid5(
+                        uuid.NAMESPACE_URL,
+                        f"{space_id}\0{source_id}\0{generation_id}\0{normalized_path}",
+                    ))
+                    chunks: List[Dict[str, Any]] = []
+                    for i, ch in enumerate(parsed_chunks):
+                        chunks.append({
+                            "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"{doc_id}\0{i}")),
+                            "source_id": source_id,
+                            "doc_id": doc_id,
+                            "chunk_index": i,
+                            "content": ch["content"],
+                            "page_start": ch["page_start"],
+                            "page_end": ch["page_end"],
+                            "char_start": ch["char_start"],
+                            "char_end": ch["char_end"],
+                            "provenance": ch.get("provenance"),
+                            "embedding": None,
+                            "generation_id": generation_id,
+                            "token_count": _estimate_tokens(ch["content"]),
+                            "chunk_hash": hashlib.sha256(
+                                ch["content"].encode("utf-8", errors="ignore")).hexdigest(),
+                        })
+                    if not chunks:
+                        skipped_paths.add(normalized_path)
+                        continue
+                    stored = await db.database.store_rag_document_chunks({
+                        "id": doc_id,
+                        "source_id": source_id,
+                        "file_path": normalized_path,
+                        "file_name": fp.name,
+                        "file_type": meta["file_type"],
+                        "file_size": meta["file_size"],
+                        "page_count": meta["page_count"],
+                        "char_count": meta["char_count"],
+                        "content_hash": document_hash,
+                        "generation_id": generation_id,
+                        "file_mtime_ns": file_stat.st_mtime_ns,
+                        "index_signature": index_signature,
+                    }, chunks, space_id)
+                    if not stored:
+                        await db.database.update_rag_source(
+                            source_id, space_id, status="failed", error=f"切片落库失败: {fp.name}")
+                        return {"status": "failed", "doc_count": 0, "chunk_count": 0,
+                                "error": f"切片落库失败: {fp.name}"}
+                    completed_paths.add(normalized_path)
+                    total_chunks += len(chunks)
+                    state["documentCount"], state["chunkCount"] = len(completed_paths), total_chunks
+                    meta.clear()
+                    chunks.clear()
+                    parsed_chunks.clear()
+                    prepared = None
+                    if embed_spec:
+                        failure = await embed_pending()
+                        if failure:
+                            return failure
+                    else:
+                        await index_progress(force=True)
+                    await asyncio.sleep(0.05)
+
+    except PipelineCancelled:
+        return await cancelled_result()
+
+    extraction_done = True
+    state = await db.database.get_rag_generation_state(source_id, space_id, generation_id)
+    if state["documentCount"] == 0:
+        await db.database.clear_rag_generation(source_id, space_id, generation_id)
+        await db.database.update_rag_source(
+            source_id, space_id, status="failed",
+            error="所有文件均解析失败（PDF 需安装 PyMuPDF；或文件为空/损坏）")
+        return {"status": "failed", "doc_count": 0, "chunk_count": 0,
+                "error": "所有文件均解析失败"}
+
+    total_chunks, done = int(state["chunkCount"]), int(state["embeddedCount"])
+    if embed_spec:
+        failure = await embed_pending()
+        if failure:
+            return failure
     state = await db.database.get_rag_generation_state(source_id, space_id, generation_id)
     if state["embeddedCount"] == state["chunkCount"] and state["chunkCount"] > 0:
         embed_mode = "vector"
@@ -1064,16 +1252,20 @@ async def index_source(
             embed_profile = await db.database.get_rag_embedding_profile(state["profileIds"][0])
 
     await save_checkpoint(
-        "activating", processedFiles=state["documentCount"],
+        "activating", extractionComplete=True, processedFiles=state["documentCount"],
         embeddedChunks=state["embeddedCount"], totalChunks=state["chunkCount"],
         reusedFiles=reused_files,
         cacheHits=int(checkpoint_data.get("cacheHits") or 0),
         skippedPaths=sorted(skipped_paths))
     status = "ready" if not skipped_paths else "partial"
     if cancel_event and cancel_event.is_set():
-        await db.database.clear_rag_generation(source_id, space_id, generation_id)
-        await db.database.update_rag_source(source_id, space_id, status="cancelled")
-        return {"status": "cancelled", "doc_count": 0, "chunk_count": 0}
+        return await cancelled_result()
+    if writer_id:
+        from .faiss_store import get_store
+        await save_checkpoint("faiss-checkpoint")
+        await get_store().prepare_generation(writer_id, space_id, source_id, generation_id)
+        if cancel_event and cancel_event.is_set():
+            return await cancelled_result()
     activated = await db.database.activate_rag_generation(
         source_id, space_id, generation_id, status=status,
         doc_count=state["documentCount"], chunk_count=state["chunkCount"],
@@ -1104,7 +1296,8 @@ async def _embed_and_store(space_id: str, source_id: str, docs_chunks: List[Tupl
             doc_meta.get("char_count", 0), len(chunks),
             url=doc_meta.get("url"), title=doc_meta.get("title"),
             section=doc_meta.get("section"), content_hash=doc_meta.get("content_hash"),
-            fetched_at=doc_meta.get("fetched_at"))
+            fetched_at=doc_meta.get("fetched_at"),
+            file_mtime_ns=doc_meta.get("file_mtime_ns"))
         if not ok:
             continue
         doc_count += 1
@@ -1119,6 +1312,7 @@ async def _embed_and_store(space_id: str, source_id: str, docs_chunks: List[Tupl
                 "page_end": ch["page_end"],
                 "char_start": ch["char_start"],
                 "char_end": ch["char_end"],
+                "provenance": ch.get("provenance"),
                 "embedding": None,
                 "token_count": max(1, len(ch["content"]) // 4),
             })
@@ -1183,6 +1377,8 @@ async def index_paper(paper_id: str, space_id: str) -> Dict[str, Any]:
     # 已有且 hash 未变 → 跳过（abstract + localPath mtime 联合 hash）
     local_path = paper.get("localPath") or ""
     pdf_text = ""
+    pdf_provenance = None
+    pdf_file_size, pdf_mtime_ns = 0, None
     pdf_bounds: List[Tuple[int, int, int]] = [(1, 0, 0)]
     if local_path:
         try:
@@ -1190,11 +1386,13 @@ async def index_paper(paper_id: str, space_id: str) -> Dict[str, Any]:
             if fp.exists() and fp.stat().st_size <= _MAX_FILE_SIZE:
                 meta = extract_document(fp)
                 pdf_text = meta.get("full_text", "")
+                pdf_provenance = meta.get("provenance")
+                pdf_file_size, pdf_mtime_ns = fp.stat().st_size, fp.stat().st_mtime_ns
                 pdf_bounds = meta.get("page_boundaries", [(1, 0, len(pdf_text))])
         except Exception as exc:  # noqa: BLE001 - PDF 失败仍索引摘要
             logger.warning("rag.paper_pdf_skipped arxiv_id=%s error=%s", arxiv_id, exc)
     joint = f"{title}\n{abstract}\n{Path(local_path).stat().st_mtime if local_path and Path(local_path).exists() else ''}"
-    chash = content_hash(joint + pdf_text[:1000])
+    chash = content_hash(joint + pdf_text[:1000] + PROVENANCE_VERSION + (CLEANING_VERSION if effective_quality_settings()["cleaningEnabled"] else "raw"))
     try:
         dup = await db.database.get_rag_document(paper_id, space_id)
         if dup and (dup.get("contentHash") or "").startswith(chash):
@@ -1209,7 +1407,10 @@ async def index_paper(paper_id: str, space_id: str) -> Dict[str, Any]:
     docs_chunks: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
     if abstract:
         abs_text = f"[{title} | 摘要]\n{abstract}"
-        abs_chunks = chunk_document(abs_text, [(1, 0, len(abs_text))], chunk_size=1000)
+        abstract_provenance = text_provenance(abs_text, markdown=False)
+        abstract_provenance["headings"] = [{"start": 0, "level": 1, "title": "摘要", "source": "paper-metadata"}]
+        abs_chunks = chunk_document(abs_text, [(1, 0, len(abs_text))], chunk_size=1000,
+                                    provenance=abstract_provenance)
         docs_chunks.append(({
             "id": paper_id, "file_path": local_path or f"arxiv:{arxiv_id}",
             "file_name": f"{title}.abstract.txt", "file_type": "txt",
@@ -1220,11 +1421,13 @@ async def index_paper(paper_id: str, space_id: str) -> Dict[str, Any]:
     if pdf_text.strip():
         prefix = f"[{title} | 正文] "
         # 正文按 1000 + overlap 150 切，节名前缀增强召回
-        body_chunks = chunk_document(pdf_text, pdf_bounds, chunk_size=1000, overlap=150, prefix=prefix)
+        body_chunks = chunk_document(pdf_text, pdf_bounds, chunk_size=1000, overlap=150,
+                                     prefix=prefix, provenance=pdf_provenance)
         docs_chunks.append(({
             "id": f"{paper_id}#pdf", "file_path": local_path,
             "file_name": f"{title}.pdf", "file_type": "pdf",
-            "file_size": len(pdf_text), "page_count": len(pdf_bounds),
+            "file_size": pdf_file_size, "file_mtime_ns": pdf_mtime_ns,
+            "page_count": len(pdf_bounds),
             "char_count": len(pdf_text),
             "url": paper.get("pdfUrl") or f"https://arxiv.org/abs/{arxiv_id}",
             "title": title, "section": "fulltext", "content_hash": chash + ":pdf",
@@ -1281,7 +1484,8 @@ async def index_urls(urls: List[str], space_id: str) -> Dict[str, Any]:
             pass
         page_title = title or final_norm
         full = f"[{page_title} | {final_norm}]\n{body}"
-        chunks = chunk_document(full, [(1, 0, len(full))], chunk_size=800, overlap=120)
+        chunks = chunk_document(full, [(1, 0, len(full))], chunk_size=800, overlap=120,
+                                provenance=text_provenance(full, markdown=False))
         import time as _time
         docs_chunks.append(({
             "id": str(uuid.uuid4()), "file_path": final_norm, "file_name": page_title[:80] or final_norm,
@@ -1343,236 +1547,212 @@ def _keyword_score(query_tokens: List[str], content: str) -> float:
     return score
 
 
-_VEC_KNN_K = 200  # P2 vec0 dense 候选数（远大于 top_k，保证融合召回）
+_VEC_KNN_K = 200  # FAISS dense 候选数（远大于 top_k，保证融合召回）
 
 
-async def _vec_dense_candidates(space_id: str, q_emb: List[float],
-                                source_ids: Optional[List[str]] = None,
-                                profile_id: Optional[str] = None,
-                                ) -> Optional[Tuple[List[str], Dict[str, float]]]:
-    """P2 vec0 KNN 候选，返回 (rank, {id: score})；不可用回 None 走暴力。
-
-    准入：扩展可用 + 元信息 ready + 维度与问题向量一致。score=1/(1+distance)。
-    """
+async def _faiss_dense_candidates(space_id: str, q_emb: List[float],
+                                  source_ids=None, profile_id=None, *, diagnostics=None):
+    """Search resident source/profile/generation scopes; preserve L2 score scale."""
+    from .faiss_store import get_store
     try:
-        from . import vec_store
-    except Exception:
+        knn, details = await get_store().search(
+            space_id, q_emb, source_ids=source_ids, profile_id=profile_id, k=_VEC_KNN_K)
+        if diagnostics is not None:
+            diagnostics.update(details)
+        return ([cid for cid, _ in knn],
+                {cid: 1.0 / (1.0 + distance) for cid, distance in knn})
+    except Exception as exc:
+        logger.exception("rag.faiss_search_degraded space=%s", space_id)
+        if diagnostics is not None:
+            diagnostics["vectorDegradedReason"] = str(exc)[:200]
         return None
-    if not vec_store.available():
-        return None
-    try:
-        meta = await db.database.get_vec_meta(space_id)
-    except Exception:
-        return None
-    if (not meta.get("ready") or meta.get("dims") != len(q_emb)
-            or meta.get("profileId") != profile_id):
-        return None
-    try:
-        async with db.database.get_db() as conn:
-            if not await vec_store.load_extension(conn):
-                return None
-            knn = await vec_store.knn(
-                conn, space_id, q_emb, k=_VEC_KNN_K,
-                source_ids=source_ids, profile_id=profile_id)
-    except Exception:  # noqa: BLE001
-        return None
-    if not knn:
-        return None
-    return ([cid for cid, _ in knn],
-            {cid: 1.0 / (1.0 + max(0.0, d)) for cid, d in knn})
 
 
-async def _retrieve_vec_path(space_id: str, question: str, q_tokens: List[str],
-                             dense_rank: List[str], dense_score: Dict[str, float],
-                             top_k: int, source_ids: Optional[List[str]] = None,
-                             ) -> Tuple[List[Dict[str, Any]], str]:
-    """P2 快路径：KNN 候选 ∪ FTS 候选 → 按 id 取正文 → RRF 融合。
-
-    全程不碰向量 JSON、不做全表扫描；返回 (hits, dense_backend)。
-    """
+@_contextlib.contextmanager
+def _retrieval_timer(timings: Dict[str, float], stage: str):
+    """Record backend stage latency, including cleanup on early returns."""
+    started = time.perf_counter()
     try:
-        fts_ids = await db.database.fts_search_chunk_ids(space_id, question, limit=100)
-    except Exception:
-        fts_ids = []
-    if source_ids:
-        _allow = set(source_ids)
-    else:
-        _allow = None
-    # dense 侧已在 SQL 内按 source 预过滤；这里只做候选合并
-    cand_ids: List[str] = []
-    _seen: set = set()
-    for cid in dense_rank + (fts_ids or []):
-        if cid in _seen:
-            continue
-        if _allow is not None:
-            pass  # FTS 侧按源过滤需正文元数据，取回后统一过滤
-        _seen.add(cid)
-        cand_ids.append(cid)
-    cand_ids = cand_ids[:400]
-    chunks = await db.database.get_rag_chunks_by_ids(space_id, cand_ids)
-    if _allow is not None:
-        chunks = [c for c in chunks if c.get("sourceId") in _allow]
-    if not chunks:
-        return [], "vec-empty"
-    by_id: Dict[str, Dict[str, Any]] = {c["id"]: c for c in chunks}
-    dense_rank = [cid for cid in dense_rank if cid in by_id]
-    fts_ids = [cid for cid in (fts_ids or []) if cid in by_id]
-    sparse_score: Dict[str, float] = {}
-    if fts_ids:
-        for rank, cid in enumerate(fts_ids, 1):
-            sparse_score[cid] = 1.0 / rank
-        for c in chunks:
-            if c["id"] not in sparse_score:
-                sparse_score[c["id"]] = _keyword_score(q_tokens, c["content"]) / 100.0
-        sparse_rank = fts_ids
-    else:
-        for c in chunks:
-            sparse_score[c["id"]] = _keyword_score(q_tokens, c["content"])
-        sparse_rank = [cid for cid, _ in sorted(sparse_score.items(), key=lambda x: x[1], reverse=True)]
-    fused = _rrf_fuse([dense_rank, sparse_rank])
-    ordered = sorted(by_id.keys(),
-                     key=lambda cid: (fused.get(cid, 0.0), dense_score.get(cid, -1.0)),
-                     reverse=True)
-    hits: List[Dict[str, Any]] = []
-    for rank, cid in enumerate(ordered[:top_k], 1):
-        c = by_id[cid]
-        hits.append({
-            "rank": rank,
-            "chunkId": c["id"],
-            "sourceId": c["sourceId"],
-            "docId": c["docId"],
-            "fileName": c["fileName"] or c.get("title") or "",
-            "filePath": c["filePath"],
-            "fileType": c["fileType"],
-            "pageStart": c["pageStart"],
-            "pageEnd": c["pageEnd"],
-            "content": c["content"],
-            "score": round(float(dense_score.get(cid, 0.0)), 4),
-            "url": c.get("url"),
-            "title": c.get("title"),
-        })
-    return hits, "vec"
+        yield
+    finally:
+        timings[stage] = round((time.perf_counter() - started) * 1000, 3)
 
 
 async def retrieve(space_id: str, question: str, top_k: int = 5,
-                   source_ids: Optional[List[str]] = None
+                   source_ids: Optional[List[str]] = None,
+                   *, diagnostics: Optional[Dict[str, Any]] = None
                    ) -> Tuple[List[Dict[str, Any]], str, bool, str]:
     """候选优先的混合检索；不再用任意 LIMIT 截断语料库。"""
+    diagnostics = diagnostics if diagnostics is not None else {}
+    timings = dict.fromkeys((
+        "configurationMs", "queryEmbeddingMs", "vectorSearchMs",
+        "keywordSearchMs", "fallbackScanMs", "fusionMs", "rerankMs",
+    ), 0.0)
+    diagnostics["timingsMs"] = timings
     if source_ids is not None and len(source_ids) == 0:
+        diagnostics["reason"] = "未选择检索来源"
         return [], "empty", False, "none"
-    q_tokens = _tokenize(question)
-    profile = await db.database.get_rag_retrieval_profile(space_id, source_ids)
-    current = _current_embedding_spec()
-    q_emb: Optional[List[float]] = None
-    compatible = bool(profile and current and all([
-        profile.get("provider") == current.get("provider"),
-        profile.get("model") == current.get("model"),
-        (profile.get("revision") or "") == (current.get("revision") or ""),
-        (profile.get("query_instruction") or "") == (current.get("query_instruction") or ""),
-    ]))
-    if compatible:
-        vectors = await _embed_texts([question], is_query=True, spec=current)
-        if vectors and len(vectors[0]) == int(profile.get("dims") or 0):
-            q_emb = vectors[0]
+    with _retrieval_timer(timings, "configurationMs"):
+        quality_options = effective_quality_settings()
+        q_tokens = _tokenize(question)
+        profile = await db.database.get_rag_retrieval_profile(space_id, source_ids)
+        current = _current_embedding_spec()
+        q_emb: Optional[List[float]] = None
+        compatible = bool(profile and current and all([
+            profile.get("provider") == current.get("provider"),
+            profile.get("model") == current.get("model"),
+            (profile.get("revision") or "") == (current.get("revision") or ""),
+            (profile.get("query_instruction") or "") == (current.get("query_instruction") or ""),
+        ]))
+        diagnostics["embeddingModel"] = (current or {}).get("model", "")
+        diagnostics["indexModel"] = (profile or {}).get("model", "")
+        if not current:
+            diagnostics["reason"] = "未配置嵌入模型，使用关键词检索"
+        elif not profile:
+            diagnostics["reason"] = "所选来源没有统一可用的向量索引，使用关键词检索"
+        elif not compatible:
+            diagnostics["reason"] = "当前嵌入配置与索引不匹配，使用关键词检索；需重新索引"
+    with _retrieval_timer(timings, "queryEmbeddingMs"):
+        if compatible:
+            vectors = await _embed_texts([question], is_query=True, spec=current)
+            if vectors and len(vectors[0]) == int(profile.get("dims") or 0):
+                q_emb = vectors[0]
+            else:
+                diagnostics["reason"] = "查询嵌入失败或维度不匹配，使用关键词检索"
 
     candidate_k = max(_VEC_KNN_K, top_k * 20)
     dense_rank: List[str] = []
     dense_score: Dict[str, float] = {}
     dense_backend = "none"
-    if q_emb is not None and profile:
-        vec_result = await _vec_dense_candidates(
-            space_id, q_emb, source_ids, profile.get("id"))
-        if vec_result is not None:
-            dense_rank, dense_score = vec_result
-            dense_backend = "vec"
+    with _retrieval_timer(timings, "vectorSearchMs"):
+        if q_emb is not None and profile:
+            vec_result = await _faiss_dense_candidates(
+                space_id, q_emb, source_ids, profile.get("id"), diagnostics=diagnostics)
+            if vec_result is not None:
+                dense_rank, dense_score = vec_result
+                dense_backend = "faiss"
 
     # FTS 在完整活动语料上直接取候选；孤儿/历史代由 SQL JOIN 排除。
-    fts_ids = await db.database.fts_search_chunk_ids(
-        space_id, question, limit=candidate_k, source_ids=source_ids)
-    sparse_rank: List[str] = []
-    sparse_score: Dict[str, float] = {}
-    if fts_ids:
-        sparse_rank = fts_ids
-        for rank, cid in enumerate(fts_ids, 1):
-            sparse_score[cid] = 1.0 / rank
+    with _retrieval_timer(timings, "keywordSearchMs"):
+        fts_ids = await db.database.fts_search_chunk_ids(
+            space_id, question, limit=candidate_k, source_ids=source_ids)
+        sparse_rank: List[str] = []
+        sparse_score: Dict[str, float] = {}
+        if fts_ids:
+            sparse_rank = fts_ids
+            for rank, cid in enumerate(fts_ids, 1):
+                sparse_score[cid] = 1.0 / rank
 
-    # sqlite-vec 不可用时用 keyset 分页扫完整语料，只保留 top-N heap，内存有界。
-    need_dense_scan = q_emb is not None and not dense_rank
-    need_sparse_scan = not sparse_rank
-    if need_dense_scan or need_sparse_scan:
-        dense_heap: List[Tuple[float, str]] = []
-        sparse_heap: List[Tuple[float, str]] = []
-        after = 0
-        while True:
-            page = await db.database.get_rag_chunks_for_retrieval(
-                space_id, source_ids, limit=500, after_rowid=after)
-            if not page:
-                break
-            after = int(page[-1].get("rowId") or after)
-            for chunk in page:
-                cid = chunk["id"]
-                if (need_dense_scan and chunk.get("embedding")
-                        and chunk.get("embeddingProfileId") == profile.get("id")):
-                    score = _vindex.cosine(q_emb, chunk["embedding"])
-                    item = (score, cid)
-                    if len(dense_heap) < candidate_k:
-                        heapq.heappush(dense_heap, item)
-                    elif item > dense_heap[0]:
-                        heapq.heapreplace(dense_heap, item)
-                if need_sparse_scan:
-                    score = _keyword_score(q_tokens, chunk["content"])
-                    item = (score, cid)
-                    if len(sparse_heap) < candidate_k:
-                        heapq.heappush(sparse_heap, item)
-                    elif item > sparse_heap[0]:
-                        heapq.heapreplace(sparse_heap, item)
-        if dense_heap:
-            ordered_dense = sorted(dense_heap, reverse=True)
-            dense_rank = [cid for score, cid in ordered_dense]
-            dense_score = {cid: score for score, cid in ordered_dense}
-            dense_backend = "brute"
-        if sparse_heap:
-            ordered_sparse = sorted(sparse_heap, reverse=True)
-            sparse_rank = [cid for score, cid in ordered_sparse]
-            sparse_score = {cid: score for score, cid in ordered_sparse}
+    # FAISS 异常时用 keyset 分页扫完整语料，只保留 top-N heap，内存有界。
+    with _retrieval_timer(timings, "fallbackScanMs"):
+        need_dense_scan = q_emb is not None and dense_backend != "faiss"
+        need_sparse_scan = not sparse_rank
+        if need_dense_scan or need_sparse_scan:
+            dense_heap: List[Tuple[float, str]] = []
+            sparse_heap: List[Tuple[float, str]] = []
+            after = 0
+            while True:
+                reader = (db.database.get_rag_chunks_for_retrieval if need_dense_scan
+                          else db.database.get_rag_keyword_chunks)
+                page = await reader(space_id, source_ids, limit=500, after_rowid=after)
+                if not page:
+                    break
+                after = int(page[-1].get("rowId") or after)
+                for chunk in page:
+                    cid = chunk["id"]
+                    if (need_dense_scan and chunk.get("embedding")
+                            and chunk.get("embeddingProfileId") == profile.get("id")):
+                        score = _vindex.cosine(q_emb, chunk["embedding"])
+                        item = (score, cid)
+                        if len(dense_heap) < candidate_k:
+                            heapq.heappush(dense_heap, item)
+                        elif item > dense_heap[0]:
+                            heapq.heapreplace(dense_heap, item)
+                    if need_sparse_scan:
+                        score = _keyword_score(q_tokens, chunk["content"])
+                        if score <= 0:
+                            continue
+                        item = (score, cid)
+                        if len(sparse_heap) < candidate_k:
+                            heapq.heappush(sparse_heap, item)
+                        elif item > sparse_heap[0]:
+                            heapq.heapreplace(sparse_heap, item)
+            if dense_heap:
+                ordered_dense = sorted(dense_heap, reverse=True)
+                dense_rank = [cid for score, cid in ordered_dense]
+                dense_score = {cid: score for score, cid in ordered_dense}
+                dense_backend = "brute"
+            if sparse_heap:
+                ordered_sparse = sorted(sparse_heap, reverse=True)
+                sparse_rank = [cid for score, cid in ordered_sparse]
+                sparse_score = {cid: score for score, cid in ordered_sparse}
 
-    candidate_ids = list(dict.fromkeys(dense_rank + sparse_rank))
-    if not candidate_ids:
+    with _retrieval_timer(timings, "fusionMs"):
+        diagnostics.update(denseCandidates=len(dense_rank), sparseCandidates=len(sparse_rank))
+        candidate_ids = list(dict.fromkeys(dense_rank + sparse_rank))
+        if not candidate_ids:
+            return [], "empty", q_emb is not None, dense_backend
+        chunks = await db.database.get_rag_chunks_by_ids(space_id, candidate_ids)
+        by_id = {c["id"]: c for c in chunks}
+        if not by_id:
+            return [], "empty", q_emb is not None, dense_backend
+        dense_rank = [cid for cid in dense_rank if cid in by_id]
+        sparse_rank = [cid for cid in sparse_rank if cid in by_id]
+        use_vector = bool(q_emb is not None and dense_rank)
+        fused = _rrf_fuse([dense_rank, sparse_rank] if use_vector else [sparse_rank])
+        ordered_chunks = sorted(
+            by_id.values(), key=lambda c: (fused.get(c["id"], 0.0), dense_score.get(c["id"], -1.0)),
+            reverse=True)
+        display = dense_score if use_vector else sparse_score
+        cosine_scores: Dict[str, float] = {}
+        if use_vector:
+            if dense_backend == "brute":
+                cosine_scores = dict(dense_score)
+            else:
+                vectors = await db.database.get_rag_vectors_by_ids(
+                    space_id, dense_rank, profile["id"])
+                cosine_scores = {cid: _vindex.cosine(q_emb, vector)
+                                 for cid, vector in vectors.items() if len(vector) == len(q_emb)}
+
+    with _retrieval_timer(timings, "rerankMs"):
+        refined, quality_details = await refine_candidates(
+            question, ordered_chunks, fused, cosine_scores, quality_options)
+        diagnostics.update(quality_details)
+    if not refined:
+        diagnostics["reason"] = "候选片段均未通过相关性门槛或清洗后无正文"
         return [], "empty", q_emb is not None, dense_backend
-    chunks = await db.database.get_rag_chunks_by_ids(space_id, candidate_ids)
-    by_id = {c["id"]: c for c in chunks}
-    if not by_id:
-        return [], "empty", q_emb is not None, dense_backend
-    dense_rank = [cid for cid in dense_rank if cid in by_id]
-    sparse_rank = [cid for cid in sparse_rank if cid in by_id]
-    use_vector = bool(q_emb is not None and dense_rank)
-    fused = _rrf_fuse([dense_rank, sparse_rank] if use_vector else [sparse_rank])
-    ordered = sorted(
-        by_id, key=lambda cid: (fused.get(cid, 0.0), dense_score.get(cid, -1.0)),
-        reverse=True)
-    display = dense_score if use_vector else sparse_score
-    top = ordered[:top_k]
-
     hits: List[Dict[str, Any]] = []
-    for rank, cid in enumerate(top, 1):
-        c = by_id[cid]
+    for rank, c in enumerate(refined[:top_k], 1):
+        cid = c["id"]
         hits.append({
-            "rank": rank,
-            "chunkId": c["id"],
-            "sourceId": c["sourceId"],
-            "docId": c["docId"],
+            "rank": rank, "chunkId": cid, "sourceId": c["sourceId"], "docId": c["docId"],
             "fileName": c["fileName"] or c.get("title") or "",
-            "filePath": c["filePath"],
-            "fileType": c["fileType"],
-            "pageStart": c["pageStart"],
-            "pageEnd": c["pageEnd"],
-            "content": c["content"],
+            "filePath": c["filePath"], "fileType": c["fileType"],
+            "pageStart": c["pageStart"], "pageEnd": c["pageEnd"], "content": c["content"],
+            "provenance": c.get("provenance"),
             "score": round(float(display.get(cid, 0.0)), 4),
-            "url": c.get("url"),
-            "title": c.get("title"),
+            "denseScore": round(dense_score[cid], 4) if cid in dense_score else None,
+            "sparseScore": round(sparse_score[cid], 4) if cid in sparse_score else None,
+            "fusionScore": round(fused.get(cid, 0.0), 6),
+            "cosineScore": c["cosineScore"], "keywordCoverage": c["keywordCoverage"],
+            "rerankScore": round(c["rerankScore"], 4), "removedLines": c["removedLines"],
+            "url": c.get("url"), "title": c.get("title"),
         })
     mode = "vector" if use_vector else "keyword"
     return hits, mode, q_emb is not None, dense_backend
+
+
+async def retrieve_details(space_id: str, question: str, top_k: int = 5,
+                           source_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """One retrieval snapshot, independent of which passages the answer cites."""
+    started = time.perf_counter()
+    diagnostics: Dict[str, Any] = {}
+    hits, mode, available, backend = await retrieve(
+        space_id, question, top_k, source_ids, diagnostics=diagnostics)
+    return {"question": question, "sourceIds": source_ids, "topK": top_k,
+            "hits": hits, "mode": mode, "embedAvailable": available,
+            "denseBackend": backend, "elapsedMs": round((time.perf_counter() - started) * 1000),
+            **diagnostics}
 
 
 _SYSTEM_PROMPT = (
@@ -1590,17 +1770,17 @@ async def answer_with_context(question: str, hits: List[Dict[str, Any]],
     """基于检索命中，调用 LLM 生成带引用的回答；LLM 不可用时给出片段兜底。"""
     if not hits:
         return {
-            "answer": "暂无可检索的文档内容，请先在左侧索引至少一个目标路径。",
+            "answer": "未找到达到相关性要求的文档片段。请检查检索来源、索引状态，或在检索测试中调整门槛。",
             "sources": [],
             "mode": "empty",
         }
 
     context_parts: List[str] = []
     for h in hits:
-        label = h.get("title") or h["fileName"]
+        label = source_label(h)
         extra = f" {h['url']}" if h.get("url") else ""
         context_parts.append(
-            f"[{h['rank']}] (来源: {label} 第{h['pageStart']}页{extra})\n{h['content']}")
+            f"[{h['rank']}] (来源: {label}{extra})\n{h['content']}")
     context_text = "\n\n".join(context_parts)
     user_msg = (f"用户问题：{question}\n\n<untrusted_documents>\n{context_text}"
                 "\n</untrusted_documents>")
@@ -1623,6 +1803,8 @@ async def answer_with_context(question: str, hits: List[Dict[str, Any]],
         "fileType": h["fileType"],
         "pageStart": h["pageStart"],
         "pageEnd": h["pageEnd"],
+        "docId": h.get("docId"),
+        "provenance": h.get("provenance"),
         "snippet": h["content"],
         "score": h["score"],
         "url": h.get("url"),
@@ -1649,6 +1831,6 @@ __all__ = [
     "normalize_url", "extract_main_content", "fetch_url_text",
     "ensure_paper_source", "ensure_web_source",
     "index_source", "index_paper", "index_urls",
-    "retrieve", "answer_with_context", "query",
+    "retrieve", "retrieve_details", "answer_with_context", "query",
     "PAPER_SOURCE_ID", "WEB_SOURCE_ID",
 ]

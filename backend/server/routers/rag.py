@@ -16,10 +16,11 @@
 from __future__ import annotations
 
 import uuid
-from typing import List, Optional
+from pathlib import Path
+from typing import Optional
 
-from fastapi import APIRouter, Depends
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, Query
+from fastapi.responses import FileResponse, JSONResponse
 
 from .. import db
 from ..deps import get_space_id
@@ -28,7 +29,7 @@ from ..llm import llm_client
 from ..rag import runner as rag_runner
 from ..rag import service as rag_service
 from ..rag import vector_index as _vindex
-from ..rag import vec_store
+from ..rag.cleaning import clean_text
 from ..schemas import RagIndexRequest, RagQueryRequest, RagWebRequest
 
 router = APIRouter(prefix="/api/rag", tags=["rag"])
@@ -52,7 +53,7 @@ async def capabilities(space_id: str = Depends(get_space_id)):
         "embedLocalAvailable": _local_model_available(),
         "supportedTypes": _SUPPORTED_TYPES,
         "pdfAvailable": _pdf_available(),
-        "vectorBackend": "sqlite-vec" if vec_store.available() else "streaming-brute",
+        "vectorBackend": "faiss",
         "faissAvailable": _vindex.faiss_available(),
         "sourceKinds": ["local", "paper", "web"],
     }
@@ -79,6 +80,9 @@ async def list_sources(space_id: str = Depends(get_space_id)):
     try:
         sources = await db.database.get_rag_sources(space_id=space_id)
         stats = await db.database.get_rag_stats(space_id=space_id)
+        queue = await db.database.get_rag_queue_summary(space_id)
+        for source in sources:
+            source["queue"] = queue.get(source["id"], {"pending": 0, "running": 0})
         return {"success": True, "sources": sources, "stats": stats}
     except Exception as exc:
         raise APIError(str(exc), code="LIST_RAG_SOURCES_FAILED")
@@ -99,12 +103,68 @@ async def get_source(source_id: str, space_id: str = Depends(get_space_id)):
 
 
 @router.get("/documents")
-async def list_documents(source_id: Optional[str] = None, space_id: str = Depends(get_space_id)):
+async def list_documents(source_id: Optional[str] = None,
+                         source_id_camel: Optional[str] = Query(None, alias="sourceId"),
+                         limit: Optional[int] = Query(None, ge=1, le=100),
+                         offset: int = Query(0, ge=0), building: bool = False,
+                         space_id: str = Depends(get_space_id)):
     try:
+        source_id = source_id_camel if source_id_camel is not None else source_id
+        if limit is not None or building:
+            page = await db.database.get_rag_document_page(
+                space_id, source_id, limit=limit or 20, offset=offset, building=building)
+            return {"success": True, **page}
         documents = await db.database.get_rag_documents(space_id=space_id, source_id=source_id)
         return {"success": True, "documents": documents}
     except Exception as exc:
         raise APIError(str(exc), code="LIST_RAG_DOCS_FAILED")
+
+
+@router.get("/documents/{doc_id}/chunks")
+async def preview_chunks(doc_id: str, limit: int = Query(10, ge=1, le=100),
+                         offset: int = Query(0, ge=0), building: bool = False,
+                         space_id: str = Depends(get_space_id)):
+    result = await db.database.get_rag_document_chunks(
+        doc_id, space_id, limit=limit, offset=offset, building=building)
+    if result is None:
+        return JSONResponse(status_code=404, content={
+            "success": False, "error": "NOT_FOUND", "message": "文档不存在或不在当前索引中"})
+    for chunk in result["chunks"]:
+        preview = clean_text(chunk["content"])
+        chunk["cleanedContent"] = preview["content"]
+        chunk["removedLines"] = preview["removedLines"]
+    return {"success": True, **result}
+
+
+@router.get("/documents/{doc_id}/file")
+async def original_document(doc_id: str, building: bool = False,
+                            space_id: str = Depends(get_space_id)):
+    """Serve only an indexed PDF visible in this space and selected generation."""
+    result = await db.database.get_rag_document_chunks(
+        doc_id, space_id, limit=1, building=building)
+    if result is None:
+        return JSONResponse(status_code=404, content={
+            "success": False, "message": "文档不存在或不在当前索引中"})
+    document = result["document"]
+    fp = Path(document["filePath"])
+    if document["fileType"] != "pdf" or fp.suffix.lower() != ".pdf" or not fp.is_file():
+        return JSONResponse(status_code=404, content={
+            "success": False, "message": "原始 PDF 不在本机，请检查文件路径"})
+    if document.get("fileMtimeNs") and fp.stat().st_mtime_ns != document["fileMtimeNs"]:
+        return JSONResponse(status_code=409, content={
+            "success": False, "message": "原文件已变更，请重新索引后定位，避免引用位置错位"})
+    return FileResponse(fp, media_type="application/pdf",
+                        filename=fp.name, content_disposition_type="inline")
+
+
+@router.post("/retrieve")
+async def retrieve_only(req: RagQueryRequest, space_id: str = Depends(get_space_id)):
+    question = (req.question or "").strip()
+    if not question:
+        raise APIError("question 不能为空", code="INVALID_QUESTION")
+    details = await rag_service.retrieve_details(
+        space_id, question, max(1, min(int(req.topK or 5), 20)), req.sourceIds)
+    return {"success": True, **details}
 
 
 @router.post("/index")
@@ -153,7 +213,7 @@ async def index_web(req: RagWebRequest, space_id: str = Depends(get_space_id)):
 async def index_paper_route(paper_id: str, space_id: str = Depends(get_space_id)):
     """单篇论文手动索引（自动联动失败时的补救入口）。"""
     try:
-        job_id = await rag_runner.submit_paper(paper_id, space_id)
+        job_id = await rag_runner.submit_paper(paper_id, space_id, foreground=True)
         source = await db.database.get_rag_source(rag_service.PAPER_SOURCE_ID, space_id=space_id)
         return {"success": True, "source": source, "status": "queued", "jobId": job_id}
     except APIError:

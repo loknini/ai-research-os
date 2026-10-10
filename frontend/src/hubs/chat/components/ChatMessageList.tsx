@@ -3,6 +3,8 @@ import { Bot, Check, ChevronLeft, ChevronRight, Copy, Edit3, Loader2, RefreshCw,
 import { Button } from '@/components/ui/button'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { cn, stripToolCallTrace } from '@/utils'
+import type { RagRetrieval } from '@/types/rag'
+import { RagRetrievalDetails } from '@/components/RagRetrievalDetails'
 import type { Conversation, Message, RagSource, ReasoningStep } from '../types'
 import type { GenPhase } from '../services/chatGenerationManager'
 import { AssistantMessageBody } from './AssistantMessageBody'
@@ -30,6 +32,7 @@ interface ChatMessageListProps {
   onToggleStreamPanel: () => void
   streamingContent: string
   streamingRagSources: RagSource[]
+  streamingRagRetrieval?: RagRetrieval
   generationPhase: GenPhase | null
   generationElapsed: number
 }
@@ -54,6 +57,7 @@ export function ChatMessageList({
   onToggleStreamPanel,
   streamingContent,
   streamingRagSources,
+  streamingRagRetrieval,
   generationPhase,
   generationElapsed,
 }: ChatMessageListProps) {
@@ -187,6 +191,7 @@ export function ChatMessageList({
                               content={message.content}
                               reasoning={message.metadata?.reasoning}
                               sources={message.metadata?.ragSources}
+                              retrieval={message.metadata?.ragRetrieval}
                             />
                           </div>
                         )}
@@ -294,6 +299,7 @@ export function ChatMessageList({
                         onToggle={onToggleStreamPanel}
                       />
                     )}
+                    {streamingRagRetrieval && <RagRetrievalDetails retrieval={streamingRagRetrieval} />}
                     {streamingContent ? (
                       <div className="bg-muted rounded-2xl px-4 py-3 max-w-full">
                         <div className="prose prose-sm dark:prose-invert max-w-none">

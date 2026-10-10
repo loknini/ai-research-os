@@ -1,6 +1,7 @@
 import { BookOpen } from 'lucide-react'
 import { cn } from '@/utils'
 import { RagSource } from '../types'
+import { RagProvenance, RagOriginalButton } from '@/components/RagProvenance'
 
 export function RagCitations({ sources, openRank, onOpenRank }: { sources: RagSource[]; openRank: number | null; onOpenRank: (rank: number | null) => void }) {
   if (!sources.length) return null
@@ -14,20 +15,20 @@ export function RagCitations({ sources, openRank, onOpenRank }: { sources: RagSo
       <div className="space-y-1.5">
         {sources.map((s) => {
           const open = openRank === s.rank
-          const pageLabel = s.pageEnd && s.pageEnd !== s.pageStart ? `第 ${s.pageStart}-${s.pageEnd} 页` : `第 ${s.pageStart} 页`
+          const pagePrefix = s.fileType === 'pdf' ? 'PDF 第' : '文本第'
+          const pageLabel = s.pageEnd && s.pageEnd !== s.pageStart ? `${pagePrefix} ${s.pageStart}-${s.pageEnd} 页` : `${pagePrefix} ${s.pageStart} 页`
           const title = s.title || s.fileName
           return (
-            <button
+            <div
               key={s.rank}
               id={`rag-cite-${s.rank}`}
-              onClick={() => onOpenRank(open ? null : s.rank)}
               className={cn('w-full text-left rounded-lg bg-background/60 border px-2.5 py-2 transition-colors', open ? 'border-primary/40 bg-primary/5' : 'border-border/50 hover:bg-background')}
             >
-              <div className="flex items-center gap-2 text-xs">
+              <button type="button" onClick={() => onOpenRank(open ? null : s.rank)} aria-expanded={open} className="flex w-full items-center gap-2 text-left text-xs">
                 <span className="inline-flex h-4 w-4 items-center justify-center rounded bg-primary/15 text-primary text-[10px] font-semibold flex-shrink-0">{s.rank}</span>
                 <span className="font-medium truncate flex-1" title={s.url || s.filePath}>{title}</span>
                 <span className="text-[10px] text-muted-foreground whitespace-nowrap flex-shrink-0">{pageLabel}</span>
-              </div>
+              </button>
               {s.url && (
                 <a
                   href={s.url}
@@ -39,8 +40,12 @@ export function RagCitations({ sources, openRank, onOpenRank }: { sources: RagSo
                   {s.url}
                 </a>
               )}
-              {open && <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground whitespace-pre-wrap border-l-2 border-border pl-2 max-h-44 overflow-auto">{s.snippet}</p>}
-            </button>
+              {open && <div className="mt-2 space-y-2">
+                <RagProvenance provenance={s.provenance} />
+                <RagOriginalButton docId={s.docId} fileType={s.fileType} pageStart={s.pageStart} provenance={s.provenance} />
+                <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground whitespace-pre-wrap border-l-2 border-border pl-2 max-h-44 overflow-auto">{s.snippet}</p>
+              </div>}
+            </div>
           )
         })}
       </div>

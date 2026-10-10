@@ -1,6 +1,6 @@
 {
   "version": "0.5.0",
-  "tables": 37,
+  "tables": 38,
   "tableList": [
     "papers",
     "cron_jobs",
@@ -36,9 +36,10 @@
     "rag_embedding_profiles",
     "rag_index_jobs",
     "rag_worker_lease",
-    "rag_vec_meta",
     "global_config",
-    "rag_embedding_cache"
+    "rag_embedding_cache",
+    "rag_faiss_state",
+    "rag_faiss_changes"
   ],
   "spaceTables": 31,
   "routers": 22,
@@ -71,6 +72,9 @@
     "scripts/db/migrations/v0001_baseline.py",
     "scripts/db/migrations/v0002_rag_resume.py",
     "scripts/db/migrations/v0003_rag_incremental.py",
+    "scripts/db/migrations/v0004_rag_provenance.py",
+    "scripts/db/migrations/v0005_rag_index_io.py",
+    "scripts/db/migrations/v0006_rag_faiss.py",
     "scripts/db/core.py",
     "backend/server/routers/__init__.py",
     "frontend/src/App.tsx",

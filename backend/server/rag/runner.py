@@ -8,7 +8,7 @@
   分批小事务 + ``with_busy_retry`` 只留作保险。
 * job 与 writer lease 均为 300s，dispatcher 每 5s 续租；进程崩溃后可被接管。
 * local 重建写入独立 generation，完成后原子切换 active generation；崩溃、取消、
-  写入失败都只清理未激活的新代，旧索引持续可用。
+  写入失败不激活新代，旧索引持续可用；取消的暂存代留待下次索引分批清理。
 * 取消：``cancel_index`` 写 DB；dispatcher 监控 DB 状态并置线程 Event。
 * local / paper / web 三类任务统一进入持久队列，避免路由旁路直接写库。
 """
@@ -18,11 +18,13 @@ import asyncio
 import logging
 import os
 import threading
+import time
 import uuid
 from typing import Dict, List, Optional
 
 from .. import db
 from . import service as rag_service
+from .faiss_store import get_store
 
 logger = logging.getLogger(__name__)
 
@@ -47,12 +49,13 @@ async def submit_index(
     return source_id
 
 
-async def submit_paper(paper_id: str, space_id: str) -> str:
+async def submit_paper(paper_id: str, space_id: str, *, foreground: bool = False) -> str:
     source = await rag_service.ensure_paper_source(space_id)
     await db.database.update_rag_source(
         source["id"], space_id, status="indexing", error="")
     return await db.database.enqueue_rag_job(
-        space_id, source["id"], "paper_index", {"paper_id": paper_id},
+        space_id, source["id"], "paper_index",
+        {"paper_id": paper_id, "priority": "foreground" if foreground else "background"},
         dedupe_key=f"paper:{paper_id}")
 
 
@@ -85,6 +88,7 @@ async def cancel_index(source_id: str, space_id: str) -> bool:
 
 async def dispatcher(stop: asyncio.Event) -> None:
     """常驻循环；先取得全局 writer lease，再认领并执行一个持久任务。"""
+    next_checkpoint = 0.0
     while not stop.is_set():
         owns_writer = await db.database.acquire_rag_worker_lease(
             _WORKER_ID, lease_sec=_LEASE_SEC)
@@ -100,6 +104,21 @@ async def dispatcher(stop: asyncio.Event) -> None:
             logger.exception("rag.claim_failed error=%s", exc)
             job = None
         if job is None:
+            # Checkpoints run only when indexing is idle, at most once per 30s.
+            # The same global writer lease prevents concurrent disk publishers.
+            if time.monotonic() >= next_checkpoint:
+                checkpoint_task = asyncio.create_task(get_store().checkpoint(_WORKER_ID))
+                try:
+                    while not checkpoint_task.done():
+                        try:
+                            await asyncio.wait_for(asyncio.shield(checkpoint_task), timeout=5)
+                        except asyncio.TimeoutError:
+                            await db.database.acquire_rag_worker_lease(_WORKER_ID, lease_sec=_LEASE_SEC)
+                    await checkpoint_task
+                    await get_store().collect_garbage(_WORKER_ID)
+                except Exception:
+                    logger.exception("rag.faiss_checkpoint_failed")
+                next_checkpoint = time.monotonic() + 30
             await db.database.release_rag_worker_lease(_WORKER_ID)
             try:
                 await asyncio.wait_for(stop.wait(), timeout=_DISPATCH_INTERVAL_SEC)
@@ -189,7 +208,7 @@ def _run_job_blocking(job: Dict, cancel_ev: threading.Event) -> Dict:
         bool(payload.get("recursive", True)), payload.get("file_types"),
         cancel_event=cancel_ev, job_id=job.get("id"),
         generation_id=job.get("generationId"),
-        checkpoint=job.get("checkpoint") or {}))
+        checkpoint=job.get("checkpoint") or {}, writer_id=_WORKER_ID))
 
 
 __all__ = ["submit_index", "submit_paper", "submit_web", "cancel_index",

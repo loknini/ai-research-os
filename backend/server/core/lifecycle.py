@@ -79,5 +79,8 @@ async def lifespan(_app: FastAPI):
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
 
+        from ..rag import faiss_store
+        await asyncio.to_thread(faiss_store.close)
+
 
 __all__ = ["lifespan"]

@@ -41,7 +41,8 @@ REQUIRED_TABLES = frozenset(
         "rag_embedding_profiles",
         "rag_index_jobs",
         "rag_worker_lease",
-        "rag_vec_meta",
+        "rag_faiss_state",
+        "rag_faiss_changes",
         "global_config",
         "schema_migrations",
     }
@@ -62,7 +63,8 @@ REQUIRED_COLUMNS = {
     "rag_documents": {"space_id", "content_hash", "generation_id"},
     "rag_chunks": {"space_id", "embedding_profile_id", "generation_id"},
     "rag_index_jobs": {"space_id", "dedupe_key"},
-    "rag_vec_meta": {"space_id", "profile_id", "ready"},
+    "rag_faiss_state": {"space_id", "profile_id", "revision", "snapshot_path"},
+    "rag_faiss_changes": {"space_id", "profile_id", "seq"},
 }
 
 
@@ -76,17 +78,29 @@ async def validate_schema(
     space_tables: Sequence[str],
     require_foreign_keys: bool = True,
     check_integrity: bool = True,
+    schema_version: int | None = None,
 ) -> None:
     """Validate structural, integrity and isolation invariants."""
     table_rows = await (
         await conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
     ).fetchall()
     tables = {str(row["name"]) for row in table_rows}
-    missing_tables = sorted(REQUIRED_TABLES - tables)
+    if schema_version is None:
+        version_row = await (await conn.execute("PRAGMA user_version")).fetchone()
+        schema_version = int(version_row[0])
+    required_tables = set(REQUIRED_TABLES)
+    required_columns = dict(REQUIRED_COLUMNS)
+    if schema_version < 6:
+        required_tables.difference_update({"rag_faiss_state", "rag_faiss_changes"})
+        required_tables.add("rag_vec_meta")
+        required_columns.pop("rag_faiss_state")
+        required_columns.pop("rag_faiss_changes")
+        required_columns["rag_vec_meta"] = {"space_id", "profile_id", "ready"}
+    missing_tables = sorted(required_tables - tables)
     if missing_tables:
         raise SchemaValidationError(f"missing required tables: {missing_tables}")
 
-    for table, required in REQUIRED_COLUMNS.items():
+    for table, required in required_columns.items():
         rows = await (await conn.execute(f'PRAGMA table_info("{table}")')).fetchall()
         columns = {str(row["name"]) for row in rows}
         missing = sorted(required - columns)

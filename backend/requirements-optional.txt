@@ -6,7 +6,6 @@
 #   pip install -r backend/requirements-optional.txt
 #
 # 说明：
-# - 不再默认安装 FAISS：SQLite-vec 是唯一推荐的派生加速层，减少双索引复杂度。
 # - trafilatura：网页正文抽取增强（未安装则用标准库简版 readability，同接口降级）
 # - modelscope / huggingface_hub（二选一安装即可，加速本地嵌入模型下载；
 #   均未安装时自动降级为标准库 urllib 下载，开箱可用，断点续传。
@@ -15,10 +14,10 @@
 #   并在设置页提示）。Windows 下 pip 默认即 CPU 版：
 #   .venv\Scripts\python -m pip install torch transformers
 # - swanlab：实验追踪集成（缺失时相关接口返回友好提示，不影响其它功能）
-# - sqlite-vec 已进入 backend/requirements.txt，不在此重复声明。
 trafilatura>=1.10
 modelscope>=1.18
 huggingface_hub>=0.23
 torch>=2.2
 transformers>=4.38
 swanlab
+# FAISS CPU and NumPy are required by backend/requirements.txt.

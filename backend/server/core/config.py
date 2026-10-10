@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from dotenv import load_dotenv
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 项目根目录是 ``backend/`` 的父目录，即 ai-research-os 目录。
@@ -72,6 +73,21 @@ class Settings(BaseSettings):
     )
     # 向量维度：0 = 自动检测（Qwen3-Embedding-0.6B 为 1024）
     embed_local_dims: int = 0
+
+    # ---- RAG quality: no extra model required by default ----
+    rag_cleaning_enabled: bool = True
+    rag_rerank_mode: str = "rules"
+    rag_rerank_model: str = ""
+    rag_rerank_candidates: int = 30
+    rag_min_cosine: float = 0.35
+    rag_min_keyword_coverage: float = 0.25
+    rag_min_rerank_score: float = 0.5
+
+    # Per worker: resident FAISS cache and bounded native CPU execution.
+    rag_faiss_threads: int = Field(default=4, ge=1, le=64)
+    rag_faiss_search_concurrency: int = Field(default=2, ge=1, le=16)
+    rag_faiss_cache_mb: int = Field(default=512, ge=16, le=65536)
+    rag_faiss_dir: Optional[str] = None
 
     # ---- 数据库 ----
     db_path: Optional[str] = None
@@ -201,6 +217,13 @@ def get_effective_llm_settings() -> dict:
         "embedLocalRevision": _pick("EMBED_LOCAL_REVISION", "embed_local_revision"),
         "embedQueryInstruction": _pick("EMBED_QUERY_INSTRUCTION", "embed_query_instruction"),
         "embedLocalDims": db_vals.get("EMBED_LOCAL_DIMS", str(getattr(settings, "embed_local_dims", 0))),
+        "cleaningEnabled": db_vals.get("RAG_CLEANING_ENABLED", str(settings.rag_cleaning_enabled).lower()),
+        "rerankMode": db_vals.get("RAG_RERANK_MODE", settings.rag_rerank_mode),
+        "rerankModel": db_vals.get("RAG_RERANK_MODEL", settings.rag_rerank_model),
+        "rerankCandidates": db_vals.get("RAG_RERANK_CANDIDATES", settings.rag_rerank_candidates),
+        "minCosine": db_vals.get("RAG_MIN_COSINE", settings.rag_min_cosine),
+        "minKeywordCoverage": db_vals.get("RAG_MIN_KEYWORD_COVERAGE", settings.rag_min_keyword_coverage),
+        "minRerankScore": db_vals.get("RAG_MIN_RERANK_SCORE", settings.rag_min_rerank_score),
         "contextWindow": _context_for_model(model),
     }
     # 类型归一

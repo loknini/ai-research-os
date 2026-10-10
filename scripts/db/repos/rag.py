@@ -10,9 +10,10 @@ import re
 import sqlite3
 import time
 import uuid
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import aiosqlite
 
@@ -24,6 +25,21 @@ from ..core import (
     get_db,
     with_busy_retry,
 )
+
+def _read_provenance(raw) -> Optional[Dict[str, Any]]:
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+        return value if isinstance(value, dict) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _dump_provenance(chunk) -> Optional[str]:
+    value = chunk.get("provenance")
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")) if value else None
+
 
 def _rag_source_to_dict(row) -> Optional[Dict[str, Any]]:
     if not row:
@@ -185,13 +201,17 @@ async def activate_rag_generation(source_id: str, space_id: str, generation_id: 
 
 
 async def clear_rag_generation(source_id: str, space_id: str, generation_id: str,
-                               *, keep: bool = False, batch_size: int = 500) -> int:
+                               *, keep: bool = False, batch_size: int = 500,
+                               preserve_legacy: bool = False, cancel_event=None) -> int:
     """删除某代，或在 keep=True 时删除该源除指定代外的历史数据。"""
     total = 0
     op = "<>" if keep else "="
     # NULL 表示 2.0 之前的旧代；激活新代后也应一并清掉。
-    gen_clause = f"(generation_id {op} ? OR generation_id IS NULL)" if keep else "generation_id = ?"
+    gen_clause = (f"(generation_id {op} ? OR generation_id IS NULL)"
+                  if keep and not preserve_legacy else f"generation_id {op} ?")
     while True:
+        if cancel_event and cancel_event.is_set():
+            return total
         async def _clear_batch() -> int:
             async with get_db(busy_timeout_ms=30000) as conn:
                 rows = await _fetchall(
@@ -201,17 +221,18 @@ async def clear_rag_generation(source_id: str, space_id: str, generation_id: str
                 ids = [r["id"] for r in rows]
                 if not ids:
                     return 0
-                await _vec_delete_for_conn(conn, space_id, ids)
                 await _fts_delete_by_chunk_ids(conn, space_id, ids)
                 placeholders = ",".join("?" for _ in ids)
                 cur = await conn.execute(
                     f"DELETE FROM rag_chunks WHERE space_id = ? AND id IN ({placeholders})",
                     [space_id, *ids])
                 return cur.rowcount or 0
+        batch_started = time.monotonic()
         n = await with_busy_retry(_clear_batch, what=f"rag-generation-clear({source_id[:8]})")
         total += n
         if n <= 0:
             break
+        await asyncio.sleep(min(1.0, max(0.05, (time.monotonic() - batch_started) * 0.25)))
     async with get_db(busy_timeout_ms=30000) as conn:
         await conn.execute(
             f"DELETE FROM rag_documents WHERE source_id = ? AND space_id = ? AND {gen_clause}",
@@ -266,7 +287,6 @@ async def clear_rag_chunks(source_id: str, space_id: str = DEFAULT_SPACE,
             ids = [r["id"] for r in rows]
             if not ids:
                 return 0
-            await _vec_delete_for_conn(conn, space_id, ids)
             await _fts_delete_by_chunk_ids(conn, space_id, ids)
             placeholders = ",".join("?" for _ in ids)
             cur = await conn.execute(
@@ -275,11 +295,13 @@ async def clear_rag_chunks(source_id: str, space_id: str = DEFAULT_SPACE,
             return cur.rowcount or 0
 
     while True:
+        batch_started = time.monotonic()
         n = await with_busy_retry(
             _clear_batch, what=f"rag-clear({str(source_id)[:8]})")
         total += n
         if n <= 0:
             break
+        await asyncio.sleep(min(1.0, max(0.05, (time.monotonic() - batch_started) * 0.25)))
     return total
 
 
@@ -379,6 +401,98 @@ async def get_rag_source_counts(source_id: str, space_id: str) -> Dict[str, int]
                 "chunkCount": int((chunks or {"n": 0})["n"])}
 
 
+def _preview_generation_clause(building: bool) -> str:
+    if building:
+        return ("d.generation_id = (SELECT j.generation_id FROM rag_index_jobs j "
+                "WHERE j.space_id = d.space_id AND j.source_id = d.source_id "
+                "AND j.status IN ('claimed','running') AND j.generation_id IS NOT NULL "
+                "ORDER BY j.created_at DESC, j.id DESC LIMIT 1)")
+    return ("((s.active_generation_id IS NULL AND d.generation_id IS NULL) "
+            "OR d.generation_id = s.active_generation_id)")
+
+
+async def get_rag_document_page(space_id: str, source_id: Optional[str] = None,
+                                *, limit: int = 20, offset: int = 0,
+                                building: bool = False) -> Dict[str, Any]:
+    """Bounded document preview; staging is visible only for a running job."""
+    limit, offset = max(1, min(limit, 100)), max(0, offset)
+    where = "d.space_id = ? AND " + _preview_generation_clause(building)
+    params: List[Any] = [space_id]
+    if source_id is not None:
+        where += " AND d.source_id = ?"
+        params.append(source_id)
+    base = (" FROM rag_documents d JOIN rag_sources s "
+            "ON s.id = d.source_id AND s.space_id = d.space_id WHERE " + where)
+    async with get_db() as conn:
+        total = await _fetchone(conn, "SELECT COUNT(*) AS n" + base, params)
+        rows = await _fetchall(conn, "SELECT d.*" + base +
+                               " ORDER BY d.file_name, d.id LIMIT ? OFFSET ?",
+                               [*params, limit, offset])
+    return {"documents": [_rag_document_to_dict(r) for r in rows],
+            "total": total["n"], "limit": limit, "offset": offset,
+            "building": building}
+
+
+async def get_rag_document_chunks(doc_id: str, space_id: str, *,
+                                   limit: int = 10, offset: int = 0,
+                                   building: bool = False) -> Optional[Dict[str, Any]]:
+    """Preview text and embedding presence without transferring vector JSON."""
+    limit, offset = max(1, min(limit, 100)), max(0, offset)
+    async with get_db() as conn:
+        doc = await _fetchone(conn,
+            "SELECT d.* FROM rag_documents d JOIN rag_sources s "
+            "ON s.id = d.source_id AND s.space_id = d.space_id "
+            "WHERE d.id = ? AND d.space_id = ? AND " + _preview_generation_clause(building),
+            (doc_id, space_id))
+        if not doc:
+            return None
+        where = " WHERE doc_id = ? AND space_id = ? AND generation_id IS ?"
+        params = [doc_id, space_id, doc["generation_id"]]
+        counts = await _fetchone(conn,
+            "SELECT COUNT(*) AS n, COALESCE(SUM(embedding IS NOT NULL), 0) AS embedded "
+            "FROM rag_chunks" + where, params)
+        rows = await _fetchall(conn,
+            "SELECT id, chunk_index, content, page_start, page_end, char_start, char_end, "
+            "token_count, embedding IS NOT NULL AS embedded, embedding_profile_id, provenance "
+            "FROM rag_chunks" + where + " ORDER BY chunk_index, id LIMIT ? OFFSET ?",
+            [*params, limit, offset])
+    chunks = [{"id": r["id"], "chunkIndex": r["chunk_index"], "content": r["content"],
+               "pageStart": r["page_start"], "pageEnd": r["page_end"],
+               "charStart": r["char_start"], "charEnd": r["char_end"],
+               "tokenCount": r["token_count"], "embedded": bool(r["embedded"]),
+               "embeddingProfileId": r["embedding_profile_id"],
+               "provenance": _read_provenance(r["provenance"])} for r in rows]
+    return {"document": _rag_document_to_dict(doc), "chunks": chunks,
+            "total": counts["n"], "embeddedCount": counts["embedded"],
+            "limit": limit, "offset": offset, "building": building}
+
+
+async def get_rag_queue_summary(space_id: str) -> Dict[str, Any]:
+    """Queue counts and latest checkpoint per source, scoped to one space."""
+    async with get_db() as conn:
+        counts = await _fetchall(conn,
+            "SELECT source_id, status, COUNT(*) AS n FROM rag_index_jobs "
+            "WHERE space_id = ? AND status IN ('pending','claimed','running') "
+            "GROUP BY source_id, status", (space_id,))
+        latest = await _fetchall(conn,
+            "WITH ranked AS (SELECT id, ROW_NUMBER() OVER (PARTITION BY source_id ORDER BY "
+            "CASE WHEN status IN ('claimed','running') THEN 0 "
+            "WHEN status = 'pending' THEN 1 ELSE 2 END, created_at DESC, id DESC) AS position "
+            "FROM rag_index_jobs WHERE space_id = ?) "
+            "SELECT j.* FROM ranked r JOIN rag_index_jobs j ON j.id = r.id "
+            "WHERE r.position = 1 AND j.space_id = ?", (space_id, space_id))
+    summary: Dict[str, Any] = {}
+    for row in counts:
+        item = summary.setdefault(row["source_id"], {"pending": 0, "running": 0})
+        item["pending" if row["status"] == "pending" else "running"] += row["n"]
+    for row in latest:
+        item = summary.setdefault(row["source_id"], {"pending": 0, "running": 0})
+        job = _rag_job_to_dict(row)
+        item["latestJob"] = {k: job[k] for k in (
+            "id", "kind", "status", "phase", "checkpoint", "error", "generationId", "updatedAt")}
+    return summary
+
+
 async def get_rag_document(doc_id: str, space_id: str = DEFAULT_SPACE) -> Optional[Dict[str, Any]]:
     async with get_db() as conn:
         row = await _fetchone(conn, 'SELECT * FROM rag_documents WHERE id = ? AND space_id = ?', (doc_id, space_id))
@@ -439,7 +553,7 @@ async def get_rag_generation_state(
     async with get_db() as conn:
         docs = await _fetchall(
             conn,
-            "SELECT id, file_path, chunk_count FROM rag_documents "
+            "SELECT id, file_path, chunk_count, index_signature FROM rag_documents "
             "WHERE source_id = ? AND space_id = ? AND generation_id = ?",
             (source_id, space_id, generation_id),
         )
@@ -462,6 +576,7 @@ async def get_rag_generation_state(
         "chunkCount": int((chunks or {"total": 0})["total"] or 0),
         "embeddedCount": int((chunks or {"embedded": 0})["embedded"] or 0),
         "completedPaths": {str(row["file_path"]) for row in docs},
+        "indexSignatures": sorted({row["index_signature"] for row in docs if row["index_signature"]}),
         "profileIds": [str(row["embedding_profile_id"]) for row in profiles],
     }
 
@@ -500,9 +615,6 @@ async def clone_rag_document_generation(
         uuid.NAMESPACE_URL,
         f"{space_id}\0{source_id}\0{generation_id}\0{old_doc_id}",
     ))
-    vec_rows: List[Any] = []
-    vec_dims = 0
-    vec_recreated = False
     try:
         async with get_db(busy_timeout_ms=30000) as conn:
             existing = await _fetchone(
@@ -555,14 +667,14 @@ async def clone_rag_document_generation(
                     INSERT INTO rag_chunks
                     (id, space_id, source_id, doc_id, chunk_index, content, page_start,
                      page_end, char_start, char_end, embedding, embedding_profile_id,
-                     generation_id, token_count, chunk_hash, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     generation_id, token_count, chunk_hash, provenance, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         new_chunk_id, space_id, source_id, new_doc_id, chunk["chunk_index"],
                         chunk["content"], chunk["page_start"], chunk["page_end"],
                         chunk["char_start"], chunk["char_end"], embedding, profile_id,
-                        generation_id, chunk["token_count"], chunk_hash, now,
+                        generation_id, chunk["token_count"], chunk_hash, chunk["provenance"], now,
                     ),
                 )
                 fts_rows.append((chunk["content"], new_chunk_id, space_id))
@@ -573,13 +685,7 @@ async def clone_rag_document_generation(
                         vector = None
                     if isinstance(vector, list) and vector:
                         embedded_count += 1
-                        vec_rows.append((new_chunk_id, source_id, profile_id, vector))
             await _fts_insert_batch(conn, fts_rows)
-            vec_dims, vec_recreated = await _vec_dual_write(conn, space_id, vec_rows)
-        if vec_dims:
-            await _vec_meta_maintain(
-                space_id, vec_dims, len(vec_rows), vec_recreated,
-                vec_rows[0][2] if vec_rows else None)
         return {"chunkCount": len(chunks), "embeddedCount": embedded_count}
     except Exception as exc:
         print(f"Clone RAG document generation error: {exc}")
@@ -636,8 +742,8 @@ async def store_rag_document_chunks(
                     INSERT INTO rag_chunks
                     (id, space_id, source_id, doc_id, chunk_index, content, page_start, page_end,
                      char_start, char_end, embedding, embedding_profile_id, generation_id,
-                     token_count, chunk_hash, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?)
+                     token_count, chunk_hash, provenance, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)
                     """,
                     (
                         chunk["id"], space_id, chunk["source_id"], chunk["doc_id"],
@@ -645,7 +751,7 @@ async def store_rag_document_chunks(
                         chunk.get("page_start"), chunk.get("page_end"),
                         chunk.get("char_start"), chunk.get("char_end"),
                         chunk.get("generation_id"), int(chunk.get("token_count") or 0),
-                        chunk.get("chunk_hash"), now,
+                        chunk.get("chunk_hash"), _dump_provenance(chunk), now,
                     ),
                 )
                 fts_rows.append((content, chunk["id"], space_id))
@@ -690,7 +796,7 @@ async def get_cached_rag_embeddings(
             placeholders = ",".join("?" for _ in part)
             rows = await _fetchall(
                 conn,
-                f"SELECT chunk_hash, embedding FROM rag_embedding_cache "
+                f"SELECT chunk_hash, embedding, last_used_at FROM rag_embedding_cache "
                 f"WHERE space_id = ? AND profile_id = ? AND chunk_hash IN ({placeholders})",
                 [space_id, profile_id, *part],
             )
@@ -701,11 +807,14 @@ async def get_cached_rag_embeddings(
                     continue
                 if isinstance(vector, list) and vector:
                     found[str(row["chunk_hash"])] = vector
-            if rows:
+            stale = [row["chunk_hash"] for row in rows
+                     if int(row["last_used_at"] or 0) < now - 60_000]
+            if stale:
+                marks = ",".join("?" for _ in stale)
                 await conn.execute(
                     f"UPDATE rag_embedding_cache SET last_used_at = ? "
-                    f"WHERE space_id = ? AND profile_id = ? AND chunk_hash IN ({placeholders})",
-                    [now, space_id, profile_id, *part],
+                    f"WHERE space_id = ? AND profile_id = ? AND chunk_hash IN ({marks})",
+                    [now, space_id, profile_id, *stale],
                 )
     return found
 
@@ -719,24 +828,27 @@ async def upsert_cached_rag_embeddings(
     valid = [row for row in rows if row.get("chunk_hash") and row.get("embedding")]
     if not valid or not profile_id:
         return 0
-    now = int(time.time() * 1000)
     async with get_db() as conn:
+        await _upsert_cached_embeddings_for_conn(conn, space_id, profile_id, [
+            (row["chunk_hash"], json.dumps(row["embedding"], separators=(",", ":")),
+             len(row["embedding"])) for row in valid])
+    return len(valid)
+
+
+async def _upsert_cached_embeddings_for_conn(conn, space_id, profile_id, rows) -> None:
+    now = int(time.time() * 1000)
+    if rows:
         await conn.executemany(
             """
             INSERT INTO rag_embedding_cache
             (space_id, profile_id, chunk_hash, embedding, dims, created_at, last_used_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(space_id, profile_id, chunk_hash) DO UPDATE SET
-                embedding=excluded.embedding, dims=excluded.dims,
                 last_used_at=excluded.last_used_at
             """,
-            [(
-                space_id, profile_id, row["chunk_hash"],
-                json.dumps(row["embedding"], ensure_ascii=False),
-                len(row["embedding"]), now, now,
-            ) for row in valid],
+            [(space_id, profile_id, chunk_hash, serialized, dims, now, now)
+             for chunk_hash, serialized, dims in rows],
         )
-    return len(valid)
 
 
 async def prune_rag_embedding_cache(space_id: str, max_entries: int = 200_000) -> int:
@@ -763,32 +875,30 @@ async def update_rag_chunk_embeddings(
     space_id: str,
     chunks: List[Dict[str, Any]],
     profile_id: str,
+    *, cache_vectors: bool = False,
 ) -> int:
-    """Persist one completed embedding batch and its sqlite-vec projection."""
+    """Atomically persist a batch, its durable FAISS changes and optional reuse cache."""
     if not chunks:
         return 0
     updated = 0
-    vec_rows: List[Tuple[str, str, str, List[float]]] = []
-    vec_dims = 0
-    vec_recreated = False
+    cache_rows = []
     try:
         async with get_db(busy_timeout_ms=30000) as conn:
             for chunk in chunks:
                 embedding = chunk.get("embedding")
                 if not isinstance(embedding, list) or not embedding:
                     continue
+                serialized = json.dumps(embedding, separators=(",", ":"))
                 cur = await conn.execute(
                     "UPDATE rag_chunks SET embedding = ?, embedding_profile_id = ? "
                     "WHERE id = ? AND space_id = ? AND embedding IS NULL",
-                    (json.dumps(embedding, ensure_ascii=False), profile_id, chunk["id"], space_id),
+                    (serialized, profile_id, chunk["id"], space_id),
                 )
                 if cur.rowcount > 0:
                     updated += 1
-                    vec_rows.append((chunk["id"], chunk["source_id"], profile_id, embedding))
-            vec_dims, vec_recreated = await _vec_dual_write(conn, space_id, vec_rows)
-        if vec_dims:
-            await _vec_meta_maintain(
-                space_id, vec_dims, len(vec_rows), vec_recreated, profile_id)
+                    if cache_vectors and chunk.get("chunk_hash"):
+                        cache_rows.append((chunk["chunk_hash"], serialized, len(embedding)))
+            await _upsert_cached_embeddings_for_conn(conn, space_id, profile_id, cache_rows)
         return updated
     except Exception as exc:
         print(f"Update RAG chunk embeddings error: {exc}")
@@ -799,126 +909,54 @@ async def insert_rag_chunks(chunks: List[Dict[str, Any]], space_id: str = DEFAUL
     """批量写入切片。chunks 元素字段见 rag_chunks 表（embedding 为 list 或 None）。
 
     FTS 与主表同事务批量同步（无触发器，见 init 迁移注释）。
-    向量双写 vec0（P2）：同事务写入含向量的行；扩展缺失/维度异常时静默跳过，
-    读路径自动回退暴力检索。
+    FAISS 变更日志由触发器在同一事务中记录；原始向量仍保存在主表。
     """
     if not chunks:
         return 0
     now = int(time.time() * 1000)
     try:
-        vec_dims = 0
-        vec_recreated = False
         async with get_db() as conn:
             fts_rows: List[Tuple[str, str, str]] = []
-            vec_rows: List[Tuple[str, str, str, List[float]]] = []
             for ch in chunks:
                 content = _clean_text_for_db(ch.get("content", ""))
                 await conn.execute('''
                     INSERT INTO rag_chunks
                     (id, space_id, source_id, doc_id, chunk_index, content, page_start, page_end,
                      char_start, char_end, embedding, embedding_profile_id, generation_id,
-                     token_count, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     token_count, provenance, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (
                     ch["id"], space_id, ch["source_id"], ch["doc_id"], ch.get("chunk_index", 0),
                     content, ch.get("page_start"), ch.get("page_end"),
                     ch.get("char_start"), ch.get("char_end"),
                     json.dumps(ch["embedding"], ensure_ascii=False) if ch.get("embedding") else None,
                     ch.get("embedding_profile_id"), ch.get("generation_id"),
-                    ch.get("token_count", 0), now,
+                    ch.get("token_count", 0), _dump_provenance(ch), now,
                 ))
                 fts_rows.append((content, ch["id"], space_id))
-                if ch.get("embedding") and ch.get("embedding_profile_id"):
-                    vec_rows.append((ch["id"], ch["source_id"],
-                                     ch["embedding_profile_id"], ch["embedding"]))
             await _fts_insert_batch(conn, fts_rows)
-            vec_dims, vec_recreated = await _vec_dual_write(conn, space_id, vec_rows)
-        if vec_dims:
-            await _vec_meta_maintain(
-                space_id, vec_dims, len(vec_rows), vec_recreated,
-                vec_rows[0][2] if vec_rows else None)
         return len(chunks)
     except Exception as e:
         print(f"Insert rag chunks error: {e}")
         return 0
 
 
-def _vec_store_or_none():
-    """懒取 vec_store（无循环导入：backend.server.__init__ 无副作用；缺包回 None）。"""
-    try:
-        from backend.server.rag import vec_store
-        return vec_store if vec_store.available() else None
-    except Exception:
-        return None
-
-
-async def _vec_dual_write(conn: aiosqlite.Connection, space_id: str,
-                          vec_rows: List[Tuple[str, str, str, List[float]]]
-                          ) -> Tuple[int, bool]:
-    """vec 双写（必须在外层写事务内调用；只碰 vec 表，不开新连接）。
-
-    返回 (dims, recreated)。元信息维护拆到提交后的 _vec_meta_maintain，
-    否则内外两层连接写同一库自死锁（SQLite 锁是库级）。
-    失败静默，读路径回退暴力。
-    """
-    if not vec_rows:
-        return 0, False
-    vs = _vec_store_or_none()
-    if vs is None:
-        return 0, False
-    try:
-        if not await vs.load_extension(conn):
-            return 0, False
-        dims = len(vec_rows[0][3])
-        exists, cur_dims, compatible = await vs.table_state(conn)
-        recreated = bool(exists and (cur_dims != dims or not compatible))
-        await vs.ensure_table(conn, dims)
-        await vs.upsert_batch(conn, space_id, vec_rows)
-        return dims, recreated
-    except Exception:
-        return 0, False
-
-
-async def _vec_meta_maintain(space_id: str, dims: int, n_written: int,
-                             recreated: bool, profile_id: Optional[str] = None) -> None:
-    """提交后在新连接上维护元信息（与写事务分离，避免自死锁）。
-
-    * 重建（模型切换）→ 本空间 + 全空间 ready=False（需重新 backfill）；
-    * 新空间首次写入 → 计一次数判定覆盖度，全覆盖则 ready=True。
-    """
-    if not dims:
-        return
-    try:
-        if recreated:
-            await set_vec_meta(space_id, dims, False, profile_id)
-            try:
-                async with get_db() as _c2:
-                    await _c2.execute(
-                        "UPDATE rag_vec_meta SET ready = 0 WHERE space_id <> ?",
-                        (space_id,))
-            except Exception:
-                pass
-            return
-        meta = await get_vec_meta(space_id)
-        if (meta["dims"] == dims and meta.get("profileId") == profile_id
-                and meta["ready"]):
-            return
-        if meta["dims"] not in (0, dims):
-            await set_vec_meta(space_id, dims, False, profile_id)
-            return
-        try:
-            async with get_db() as _c3:
-                row = await _fetchone(
-                    _c3, "SELECT COUNT(*) AS n FROM rag_chunks"
-                         " WHERE space_id = ? AND embedding IS NOT NULL",
-                    (space_id,))
-                total = row["n"] if row else 0
-            # 本批即全部（新空间）→ 直接就绪；否则等 backfill 收尾
-            await set_vec_meta(space_id, dims, total <= n_written, profile_id)
-        except Exception:
-            pass
-    except Exception:
-        pass
+def read_rag_benchmark_vectors(db_path: Path, space_id: str, profile_id: str,
+                               limit: int = 50_000) -> List[Dict[str, Any]]:
+    """Read only active, scoped vectors for an offline benchmark; never migrate/write."""
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT c.id, c.source_id, c.embedding, c.content FROM rag_chunks c "
+            "JOIN rag_sources s ON s.id=c.source_id AND s.space_id=c.space_id "
+            "WHERE c.space_id=? AND c.embedding_profile_id=? AND c.embedding IS NOT NULL "
+            "AND ((s.active_generation_id IS NULL AND c.generation_id IS NULL) "
+            "OR c.generation_id=s.active_generation_id) ORDER BY c.rowid LIMIT ?",
+            (space_id, profile_id, max(1, int(limit)) + 1),
+        ).fetchall()
+        if len(rows) > limit:
+            raise ValueError(f"Corpus exceeds benchmark limit {limit}; raise --limit explicitly")
+        return [dict(row) for row in rows]
 
 
 async def get_rag_chunks_for_retrieval(space_id: str = DEFAULT_SPACE,
@@ -945,7 +983,7 @@ async def get_rag_chunks_for_retrieval(space_id: str = DEFAULT_SPACE,
             placeholders = ",".join("?" for _ in source_ids)
             query = (
                 "SELECT c.rowid AS _rowid, c.id, c.source_id, c.doc_id, c.content, c.embedding, "
-                "c.embedding_profile_id, c.generation_id, c.page_start, "
+                "c.embedding_profile_id, c.generation_id, c.provenance, c.page_start, "
                 f"c.page_end, d.file_name, d.file_path, d.file_type{_extra} "
                 "FROM rag_chunks c LEFT JOIN rag_documents d ON c.doc_id = d.id AND c.space_id = d.space_id "
                 "JOIN rag_sources s ON s.id = c.source_id AND s.space_id = c.space_id "
@@ -957,7 +995,7 @@ async def get_rag_chunks_for_retrieval(space_id: str = DEFAULT_SPACE,
         else:
             query = (
                 "SELECT c.rowid AS _rowid, c.id, c.source_id, c.doc_id, c.content, c.embedding, "
-                "c.embedding_profile_id, c.generation_id, c.page_start, "
+                "c.embedding_profile_id, c.generation_id, c.provenance, c.page_start, "
                 f"c.page_end, d.file_name, d.file_path, d.file_type{_extra} "
                 "FROM rag_chunks c LEFT JOIN rag_documents d ON c.doc_id = d.id AND c.space_id = d.space_id "
                 "JOIN rag_sources s ON s.id = c.source_id AND s.space_id = c.space_id "
@@ -998,6 +1036,7 @@ async def get_rag_chunks_for_retrieval(space_id: str = DEFAULT_SPACE,
                 "generationId": r["generation_id"],
                 "pageStart": r["page_start"],
                 "pageEnd": r["page_end"],
+                "provenance": _read_provenance(r["provenance"]),
                 "fileName": r["file_name"],
                 "filePath": r["file_path"],
                 "fileType": r["file_type"],
@@ -1005,6 +1044,27 @@ async def get_rag_chunks_for_retrieval(space_id: str = DEFAULT_SPACE,
                 "title": _title,
             })
         return out
+
+
+async def get_rag_keyword_chunks(space_id, source_ids=None, *, limit=500, after_rowid=0):
+    """Keyword fallback reads only IDs/content, never embedding JSON or provenance."""
+    if source_ids is not None and not source_ids:
+        return []
+    params = [space_id, after_rowid]
+    source_sql = ""
+    if source_ids is not None:
+        source_sql = " AND c.source_id IN (" + ",".join("?" for _ in source_ids) + ")"
+        params.extend(source_ids)
+    params.append(limit)
+    async with get_db() as conn:
+        rows = await _fetchall(conn,
+            "SELECT c.id,c.rowid AS row_id,c.content FROM rag_chunks c "
+            "JOIN rag_sources s ON s.space_id=c.space_id AND s.id=c.source_id "
+            "WHERE c.space_id=? AND c.rowid>? "
+            "AND ((s.active_generation_id IS NULL AND c.generation_id IS NULL) "
+            "OR c.generation_id=s.active_generation_id)" + source_sql +
+            " ORDER BY c.rowid LIMIT ?", params)
+        return [{"id": r["id"], "rowId": r["row_id"], "content": r["content"]} for r in rows]
 
 
 async def get_rag_chunks_by_ids(space_id: str = DEFAULT_SPACE,
@@ -1029,7 +1089,7 @@ async def get_rag_chunks_by_ids(space_id: str = DEFAULT_SPACE,
                 placeholders = ",".join("?" for _ in part)
                 rows = await _fetchall(
                     conn,
-                    "SELECT c.id, c.source_id, c.doc_id, c.content, c.page_start, "
+                    "SELECT c.id, c.source_id, c.doc_id, c.content, c.provenance, c.page_start, "
                     f"c.page_end, c.embedding_profile_id, c.generation_id, "
                     f"d.file_name, d.file_path, d.file_type{_extra} "
                     "FROM rag_chunks c LEFT JOIN rag_documents d"
@@ -1058,6 +1118,7 @@ async def get_rag_chunks_by_ids(space_id: str = DEFAULT_SPACE,
                         "generationId": r["generation_id"],
                         "pageStart": r["page_start"],
                         "pageEnd": r["page_end"],
+                        "provenance": _read_provenance(r["provenance"]),
                         "fileName": r["file_name"],
                         "filePath": r["file_path"],
                         "fileType": r["file_type"],
@@ -1067,6 +1128,36 @@ async def get_rag_chunks_by_ids(space_id: str = DEFAULT_SPACE,
             return out
     except Exception:
         return []
+
+
+async def get_rag_vectors_by_ids(space_id: str, chunk_ids: List[str],
+                                 profile_id: str) -> Dict[str, List[float]]:
+    """Read only active candidate vectors for consistent cosine gating."""
+    import math
+    result: Dict[str, List[float]] = {}
+    async with get_db() as conn:
+        for start in range(0, len(chunk_ids), 400):
+            ids = chunk_ids[start:start + 400]
+            placeholders = ",".join("?" for _ in ids)
+            rows = await _fetchall(conn,
+                "SELECT c.id, c.embedding FROM rag_chunks c JOIN rag_sources s "
+                "ON s.id=c.source_id AND s.space_id=c.space_id "
+                "WHERE c.space_id=? AND c.embedding_profile_id=? "
+                f"AND c.id IN ({placeholders}) "
+                "AND ((s.active_generation_id IS NULL AND c.generation_id IS NULL) "
+                "OR c.generation_id=s.active_generation_id)",
+                [space_id, profile_id, *ids])
+            for row in rows:
+                try:
+                    values = json.loads(row["embedding"] or "null")
+                    if not isinstance(values, list) or not values:
+                        continue
+                    vector = [float(value) for value in values]
+                    if all(math.isfinite(value) for value in vector):
+                        result[row["id"]] = vector
+                except (TypeError, ValueError):
+                    continue
+    return result
 
 
 async def get_rag_document_by_hash(content_hash: str, space_id: str = DEFAULT_SPACE,
@@ -1115,14 +1206,13 @@ async def get_rag_document_by_url(url: str, space_id: str = DEFAULT_SPACE) -> Op
 
 
 async def delete_rag_document(doc_id: str, space_id: str = DEFAULT_SPACE) -> bool:
-    """删除单文档 + 其切片（论文删除级联用）。FTS/vec 显式同步（无触发器）。"""
+    """删除单文档 + 其切片（论文删除级联用）。FTS 显式同步，FAISS 变更由事务触发器记录。"""
     try:
         async with get_db() as conn:
             rows = await _fetchall(
                 conn, 'SELECT id FROM rag_chunks WHERE doc_id = ? AND space_id = ?',
                 (doc_id, space_id))
             ids = [r["id"] for r in rows]
-            await _vec_delete_for_conn(conn, space_id, ids)
             await _fts_delete_by_chunk_ids(conn, space_id, ids)
             await conn.execute('DELETE FROM rag_chunks WHERE doc_id = ? AND space_id = ?', (doc_id, space_id))
             cur = await conn.execute('DELETE FROM rag_documents WHERE id = ? AND space_id = ?', (doc_id, space_id))
@@ -1130,21 +1220,6 @@ async def delete_rag_document(doc_id: str, space_id: str = DEFAULT_SPACE) -> boo
     except Exception as e:
         print(f"Delete rag document error: {e}")
         return False
-
-
-async def _vec_delete_for_conn(conn: aiosqlite.Connection,
-                               space_id: str, ids: List[str]) -> None:
-    """同连接删 vec 行（失败静默；读路径以主表为准，孤儿由回填/清理兜底）。"""
-    if not ids:
-        return
-    vs = _vec_store_or_none()
-    if vs is None:
-        return
-    try:
-        if await vs.load_extension(conn):
-            await vs.delete_by_chunk_ids(conn, space_id, ids)
-    except Exception:
-        pass
 
 
 async def ensure_rag_source(source_id: str, space_id: str, name: str, kind: str = "local",
@@ -1233,7 +1308,7 @@ async def has_rag_vectors(space_id: str = DEFAULT_SPACE,
     """某空间（可限定来源）是否存在带向量的切片（EXISTS 语义，命中即停）。
 
     供检索入口做 any_vec 门：零向量时直接跳过问题嵌入，省 API token 与
-    本地模型加载（vec0 行只可能来自含向量的切片，同一门适用）。
+    本地模型加载（FAISS 同样只索引带向量的切片）。
     """
     try:
         async with get_db() as conn:
@@ -1269,7 +1344,7 @@ async def get_rag_retrieval_profile(space_id: str = DEFAULT_SPACE,
                 params.extend(source_ids)
             rows = await _fetchall(
                 conn,
-                "SELECT DISTINCT c.embedding_profile_id AS profile_id FROM rag_chunks c "
+                "SELECT DISTINCT c.embedding_profile_id AS profile_id FROM rag_chunks c INDEXED BY idx_rag_chunks_faiss_scope "
                 "JOIN rag_sources s ON s.id = c.source_id AND s.space_id = c.space_id "
                 "WHERE c.space_id = ? AND c.embedding IS NOT NULL "
                 "AND c.embedding_profile_id IS NOT NULL "
@@ -1382,6 +1457,13 @@ async def enqueue_rag_job(space_id: str, source_id: str, kind: str,
                       " ORDER BY created_at DESC LIMIT 1",
                 (space_id, dedupe_key))
             if row:
+                if payload.get("priority") == "foreground":
+                    previous = json.loads(row["payload"] or "{}")
+                    previous["priority"] = "foreground"
+                    await conn.execute(
+                        "UPDATE rag_index_jobs SET payload = ?, updated_at = ? "
+                        "WHERE id = ? AND space_id = ?",
+                        (json.dumps(previous, ensure_ascii=False), now, row["id"], space_id))
                 return row["id"]
             job_id = str(uuid.uuid4())
             await conn.execute('''
@@ -1498,7 +1580,9 @@ async def claim_rag_index_job(worker_id: str, lease_sec: int = 7200) -> Optional
                     WHERE status = 'pending'
                        OR ((status = 'claimed' OR status = 'running')
                            AND (lease_expires_at IS NULL OR lease_expires_at < ?))
-                    ORDER BY created_at ASC LIMIT 1
+                    ORDER BY CASE WHEN kind = 'paper_index'
+                        AND COALESCE(json_extract(payload, '$.priority'), 'background') != 'foreground'
+                        THEN 1 ELSE 0 END, created_at ASC, id ASC LIMIT 1
                 ) RETURNING *
             ''', (worker_id, now + lease_sec * 1000, now, now))
             row = await cur.fetchone()
@@ -1583,39 +1667,6 @@ async def cancel_rag_index_jobs(space_id: str, source_id: str) -> int:
         return 0
 
 
-async def get_vec_meta(space_id: str = DEFAULT_SPACE) -> Dict[str, Any]:
-    """取某空间向量存储元信息（无记录回默认值 ready=0，即暴力检索）。"""
-    try:
-        async with get_db() as conn:
-            row = await _fetchone(
-                conn, 'SELECT dims, profile_id, ready, updated_at FROM rag_vec_meta WHERE space_id = ?',
-                (space_id,))
-            if not row:
-                return {"dims": 0, "profileId": None, "ready": False, "updatedAt": 0}
-            return {"dims": row["dims"] or 0, "ready": bool(row["ready"]),
-                    "profileId": row["profile_id"],
-                    "updatedAt": row["updated_at"] or 0}
-    except Exception:
-        return {"dims": 0, "profileId": None, "ready": False, "updatedAt": 0}
-
-
-async def set_vec_meta(space_id: str = DEFAULT_SPACE, dims: int = 0,
-                       ready: bool = False, profile_id: Optional[str] = None) -> bool:
-    """写向量存储元信息（backfill 收尾置 ready=1；维度变化置 ready=0）。"""
-    try:
-        async with get_db() as conn:
-            now = int(time.time() * 1000)
-            await conn.execute(
-                'INSERT INTO rag_vec_meta (space_id, dims, profile_id, ready, updated_at)'
-                ' VALUES (?, ?, ?, ?, ?)'
-                ' ON CONFLICT(space_id) DO UPDATE SET dims=excluded.dims,'
-                ' profile_id=excluded.profile_id, ready=excluded.ready, updated_at=excluded.updated_at',
-                (space_id, dims, profile_id, 1 if ready else 0, now))
-            return True
-    except Exception:
-        return False
-
-
 __all__ = [
     "_rag_source_to_dict",
     "create_rag_source",
@@ -1631,6 +1682,9 @@ __all__ = [
     "_rag_document_to_dict",
     "create_rag_document",
     "get_rag_documents",
+    "get_rag_document_page",
+    "get_rag_document_chunks",
+    "get_rag_queue_summary",
     "get_rag_source_counts",
     "get_rag_document",
     "update_rag_document",
@@ -1647,15 +1701,13 @@ __all__ = [
     "prune_rag_embedding_cache",
     "update_rag_chunk_embeddings",
     "insert_rag_chunks",
-    "_vec_store_or_none",
-    "_vec_dual_write",
-    "_vec_meta_maintain",
     "get_rag_chunks_for_retrieval",
     "get_rag_chunks_by_ids",
+    "get_rag_keyword_chunks",
+    "get_rag_vectors_by_ids",
     "get_rag_document_by_hash",
     "get_rag_document_by_url",
     "delete_rag_document",
-    "_vec_delete_for_conn",
     "ensure_rag_source",
     "_compile_fts_query",
     "fts_search_chunk_ids",
@@ -1675,6 +1727,124 @@ __all__ = [
     "renew_rag_job_lease",
     "finish_rag_index_job",
     "cancel_rag_index_jobs",
-    "get_vec_meta",
-    "set_vec_meta",
 ]
+
+# Scoped FAISS state and vector reads live here, not in the search service.
+async def get_rag_faiss_scopes(space_id=None, source_ids=None, profile_id=None):
+    params = []
+    where = ["f.generation_key=COALESCE(s.active_generation_id,'')"]
+    if space_id is not None:
+        where.append("f.space_id=?")
+        params.append(space_id)
+    if source_ids is not None:
+        if not source_ids:
+            return []
+        where.append("f.source_id IN (" + ",".join("?" for _ in source_ids) + ")")
+        params.extend(source_ids)
+    if profile_id is not None:
+        where.append("f.profile_id=?")
+        params.append(profile_id)
+    async with get_db() as conn:
+        rows = await _fetchall(conn,
+            "SELECT f.* FROM rag_faiss_state f JOIN rag_sources s "
+            "ON s.id=f.source_id AND s.space_id=f.space_id WHERE "
+            + " AND ".join(where) + " ORDER BY f.space_id,f.source_id,f.profile_id", params)
+        return [dict(row) for row in rows]
+
+
+
+
+@contextmanager
+def read_rag_faiss_scope(db_path, scope, since=-1):
+    """A consistent WAL read snapshot, streaming vectors in bounded batches.
+
+    Current values coalesce repeated updates. Missing rows represent deletions.
+    A pruned journal forces a full reload, never an incomplete delta.
+    """
+    key = tuple(scope)
+    with closing(sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        row = conn.execute(
+            "SELECT * FROM rag_faiss_state WHERE space_id=? AND source_id=? "
+            "AND generation_key=? AND profile_id=?", key).fetchone()
+        if row is None:
+            raise RuntimeError("FAISS scope no longer exists")
+        state = dict(row)
+        full = since < 0 or since < state["log_floor"]
+        params = [key[0], key[1], key[2] or None, key[3]]
+        if full:
+            cursor = conn.execute(
+                "SELECT id,embedding FROM rag_chunks WHERE space_id=? AND source_id=? "
+                "AND generation_id IS ? AND embedding_profile_id=? AND embedding IS NOT NULL",
+                params)
+        else:
+            cursor = conn.execute(
+                "SELECT changes.chunk_id AS id,c.embedding FROM "
+                "(SELECT DISTINCT chunk_id FROM rag_faiss_changes WHERE space_id=? "
+                "AND source_id=? AND generation_key=? AND profile_id=? AND seq>?) changes "
+                "LEFT JOIN rag_chunks c ON c.id=changes.chunk_id AND c.space_id=? "
+                "AND c.source_id=? AND c.generation_id IS ? AND c.embedding_profile_id=?",
+                [*key, since, *params])
+        def batches():
+            while True:
+                rows = cursor.fetchmany(512)
+                if not rows:
+                    break
+                yield [(str(r["id"]), json.loads(r["embedding"]) if r["embedding"] else None)
+                       for r in rows]
+        yield state, full, batches()
+
+
+async def publish_rag_faiss_snapshot(scope, revision, path, worker_id):
+    """Publish only while holding the writer lease; prune durable deltas safely."""
+    now = int(time.time() * 1000)
+    async with get_db() as conn:
+        # Taking the write lock first prevents lease takeover between check and CAS.
+        await conn.execute("BEGIN IMMEDIATE")
+        lease = await _fetchone(conn, "SELECT owner,expires_at FROM rag_worker_lease "
+            "WHERE name='index-writer'")
+        if not lease or lease["owner"] != worker_id or lease["expires_at"] <= now:
+            return False
+        cur = await conn.execute(
+            "UPDATE rag_faiss_state SET snapshot_path=?,snapshot_revision=?,log_floor=? "
+            "WHERE space_id=? AND source_id=? AND generation_key=? AND profile_id=? "
+            "AND revision>=? AND snapshot_revision<=?",
+            [str(path), revision, revision, *scope, revision, revision])
+        if cur.rowcount > 0:
+            await conn.execute("DELETE FROM rag_faiss_changes WHERE space_id=? "
+                "AND source_id=? AND generation_key=? AND profile_id=? AND seq<=?",
+                [*scope, revision])
+        return cur.rowcount > 0
+
+
+async def get_rag_faiss_generation_scopes(space_id, source_id, generation_id):
+    async with get_db() as conn:
+        rows = await _fetchall(conn, "SELECT * FROM rag_faiss_state WHERE space_id=? "
+            "AND source_id=? AND generation_key=?", [space_id, source_id, generation_id or ""])
+        return [dict(row) for row in rows]
+
+
+async def get_rag_faiss_snapshot_paths():
+    async with get_db() as conn:
+        # Completed cleanup removes scopes only once their canonical vectors are gone.
+        await conn.execute("DELETE FROM rag_faiss_changes WHERE EXISTS "
+            "(SELECT 1 FROM rag_faiss_state f WHERE f.space_id=rag_faiss_changes.space_id "
+            "AND f.source_id=rag_faiss_changes.source_id "
+            "AND f.generation_key=rag_faiss_changes.generation_key "
+            "AND f.profile_id=rag_faiss_changes.profile_id AND NOT EXISTS "
+            "(SELECT 1 FROM rag_chunks c WHERE c.space_id=f.space_id AND c.source_id=f.source_id "
+            "AND c.generation_id IS NULLIF(f.generation_key,'') "
+            "AND c.embedding_profile_id=f.profile_id AND c.embedding IS NOT NULL))")
+        await conn.execute("DELETE FROM rag_faiss_state WHERE NOT EXISTS "
+            "(SELECT 1 FROM rag_chunks c WHERE c.space_id=rag_faiss_state.space_id "
+            "AND c.source_id=rag_faiss_state.source_id "
+            "AND c.generation_id IS NULLIF(rag_faiss_state.generation_key,'') "
+            "AND c.embedding_profile_id=rag_faiss_state.profile_id AND c.embedding IS NOT NULL)")
+        rows = await _fetchall(conn, "SELECT snapshot_path FROM rag_faiss_state "
+            "WHERE snapshot_path IS NOT NULL")
+        return {row["snapshot_path"] for row in rows}
+
+
+__all__ += ["get_rag_faiss_scopes", "read_rag_faiss_scope", "publish_rag_faiss_snapshot",
+            "get_rag_faiss_generation_scopes", "get_rag_faiss_snapshot_paths"]

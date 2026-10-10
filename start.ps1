@@ -130,7 +130,7 @@ if (Test-Path -LiteralPath $RequirementsStamp) {
 }
 $BackendImportsReady = $false
 if ($InstalledRequirementsHash -eq $RequirementsHash) {
-    & "$VenvPython" -c "import aiosqlite, dotenv, fastapi, jsonschema, multipart, pydantic, pydantic_settings, pymupdf, requests, sqlite3, sqlite_vec, uvicorn; c=sqlite3.connect(':memory:'); c.enable_load_extension(True); sqlite_vec.load(c); assert c.execute('select vec_version()').fetchone()[0]" 2>$null
+    & "$VenvPython" -c "import aiosqlite, dotenv, fastapi, faiss, jsonschema, multipart, numpy, pydantic, pydantic_settings, pymupdf, requests, uvicorn; i=faiss.IndexFlatL2(2); v=numpy.array([[1.,0.]],dtype=numpy.float32); i.add(v); assert i.search(v,1)[0][0,0] == 0" 2>$null
     $BackendImportsReady = ($LASTEXITCODE -eq 0)
 }
 if (-not $BackendImportsReady) {
@@ -140,7 +140,7 @@ if (-not $BackendImportsReady) {
         Write-Host "❌ 后端依赖安装失败，请手动执行: $VenvPython -m pip install -r backend/requirements.txt" -ForegroundColor Red
         exit 1
     }
-    & "$VenvPython" -c "import aiosqlite, dotenv, fastapi, jsonschema, multipart, pydantic, pydantic_settings, pymupdf, requests, sqlite3, sqlite_vec, uvicorn; c=sqlite3.connect(':memory:'); c.enable_load_extension(True); sqlite_vec.load(c); assert c.execute('select vec_version()').fetchone()[0]" 2>$null
+    & "$VenvPython" -c "import aiosqlite, dotenv, fastapi, faiss, jsonschema, multipart, numpy, pydantic, pydantic_settings, pymupdf, requests, uvicorn; i=faiss.IndexFlatL2(2); v=numpy.array([[1.,0.]],dtype=numpy.float32); i.add(v); assert i.search(v,1)[0][0,0] == 0" 2>$null
     if ($LASTEXITCODE -ne 0) {
         Write-Host "❌ 后端依赖安装后仍无法导入，请检查上方 pip 输出" -ForegroundColor Red
         exit 1

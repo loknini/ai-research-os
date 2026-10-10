@@ -190,6 +190,7 @@ DAG 运行还会发送 `node_queued` / `node_start` / `node_complete` / `node_fa
 | `context` | `{estimated_tokens, limit, compressed}`，前端据此显示上下文占用 |
 | `error` | 错误信息 |
 | `rag_sources` | 命中引用（仅 `rag_enabled` 且实际引用时） |
+| `rag_retrieval` | 本次完整检索快照：问题、Top-K 命中正文与 ID、召回/融合分数、耗时、模型、候选数及降级原因；在生成回答前发送，独立于实际引用，随 assistant 消息 metadata 保存 |
 
 流末尾输出 `data: [DONE]`。前端解析器同时兼容早期无 `data:` 前缀的历史格式。
 
@@ -419,17 +420,65 @@ Vault 元数据接口经 `run_script("obsidian_service.py", ...)` 注入 `SPACE_
 | GET | `/api/rag/capabilities` | 返回 PDF 解析、嵌入配置等能力状态 |
 | GET | `/api/rag/sources` | 索引源列表与统计 |
 | GET | `/api/rag/sources/{source_id}` | 索引源详情 |
-| GET | `/api/rag/documents?sourceId=` | 索引文档列表 |
+| GET | `/api/rag/documents?sourceId=&limit=20&offset=0&building=false` | 分页文档列表；`source_id` 兼容旧调用，`building=true` 只预览当前运行任务的暂存代 |
+| GET | `/api/rag/documents/{doc_id}/chunks?limit=10&offset=0&building=false` | 分页切片原文、`cleanedContent` 清洗预览及 `removedLines` 原因、页码/字符区间、token 估算与向量存在状态；不返回向量数组；不可见文档返回 404 |
+| GET | `/api/rag/documents/{doc_id}/file?building=false` | 返回当前空间、所选索引代中的本机原始 PDF；不存在或不可见返回 404，已记录的文件修改时间不匹配返回 409；用于按 PDF 页码定位与原文行高亮 |
+| POST | `/api/rag/retrieve` | 仅检索，不调用回答 LLM；请求与 query 相同，返回完整检索快照；`elapsedMs` 为后端总耗时（包含查询嵌入，不包含网络传输/回答生成），`timingsMs` 分别记录配置检查、查询嵌入、向量召回、关键词召回、回退扫描和正文读取/融合排序、清洗与精排过滤（`rerankMs`）耗时，单位 ms；`denseBackend=faiss` 表示 FAISS CPU，`indexRefreshMs` 是包含在向量召回内的加载/刷新耗时，`vectorDegradedReason` 在索引异常并回退时返回 |
 | POST | `/api/rag/index` | 后台建立文件/目录索引 |
 | POST | `/api/rag/web` | URL 列表进入统一后台索引队列，返回 `status=queued/jobId` |
 | POST | `/api/rag/papers/{paper_id}/index` | 单篇论文进入统一后台索引队列，返回 `status=queued/jobId` |
 | POST | `/api/rag/sources/{source_id}/reindex` | 重建指定索引源 |
 | POST | `/api/rag/sources/{source_id}/cancel` | 取消进行中的索引 |
 | DELETE | `/api/rag/sources/{source_id}` | 级联删除索引源、文档与切片 |
-| POST | `/api/rag/query` | 检索并返回命中切片；可选生成带引用回答 |
+| POST | `/api/rag/query` | 检索并生成带引用回答，返回命中切片 |
 
 所有写索引接口均为异步入队；客户端通过 `/api/rag/sources` 的 `status/progress`
 观察完成状态。重建期间旧活动代继续可查，成功后一次切换。
+
+质量配置通过管理接口 `GET/POST /api/settings/rag` 读写，对所有空间生效，
+沿用本机免令牌、远程需要 `X-Admin-Token` 的管理边界。POST 完整配置：
+
+```json
+{
+  "cleaningEnabled": true,
+  "rerankMode": "rules",
+  "rerankModel": "",
+  "rerankCandidates": 30,
+  "minCosine": 0.35,
+  "minKeywordCoverage": 0.25,
+  "minRerankScore": 0.5
+}
+```
+
+`rerankMode` 支持 `rules/local/off`。规则模式采用实际余弦相关度、关键词覆盖
+和归一化 RRF 分数排序；关键词覆盖或余弦相关度至少满足一项门槛。
+`local` 进一步批量计算问题/片段 Cross-Encoder 分数并应用模型门槛；
+`rerankModel` 必须指向本机已下载的单分数或二分类模型目录，需要可选
+torch/transformers 及 safetensors 权重，不自动下载或执行远程模型代码，
+加载失败回退规则精排。`off` 关闭精排与相关性门槛，仍按清洗开关清理正文及去重。
+
+检索快照新增 `rerankMode/rerankFallback/rerankEvaluated`、
+`cleanedCandidates/filteredCandidates/needsReindex/thresholds/rejectedCandidates`；
+命中新增 `cosineScore/keywordCoverage/rerankScore/removedLines`。
+过滤原因最多保留 10 条，空结果不会补入无关片段；这些分数用于筛选与排序，
+默认门槛并非经黄金集校准的正确率。多 Worker 配置最长约 5 秒刷新。
+
+新建索引在切片及嵌入前清洗，清洗变更更新索引签名；原文件与页码/字符坐标保留。
+旧向量需重新索引后才体现输入清洗，已有切片先在预览和检索返回正文中清理已知推广提示；
+重复页边文字的识别需要完整文档的多页上下文，仅在重新抽取时执行。
+
+---
+
+切片预览与检索命中的 `provenance` 可为空（兼容旧索引），新切片包含：
+
+- `version`、`sectionPath`（章节路径）、`sectionSource`（目录/标题等识别依据）、`offsetBasis: "original-page-text"`。
+- `sourceSpans[]`：`page` 是从 1 开始的 PDF 物理页；`pageLabel` 是 PDF 内声明的标签，不推断印刷页码。
+- `charStart/charEnd` 为原页抽取文本的半开区间，`textStart/textEnd` 为当前切片正文的半开区间（包括切片前缀）；重建所插入的空格/换行不伪造原文坐标。
+- `bbox` 为未旋转页面上的文本行矩形（PDF points），无法可靠定位时为空；`pageWidth/pageHeight/rotation` 用于预览高亮。行内截取按整行定位。
+- PDF 版面元数据为可选扩展：`layoutVersion`、`chunkType`（body/figure/aside/unknown）、`regionId` 或 `regionIds`、`caption`、`layoutStatus`（confirmed/uncertain）、`regionBoxes[]`（page/pageLabel/bbox/pageWidth/pageHeight/rotation）。
+- `textWarnings[]` 表示需核对的图内短字符；`excludedRegions[]` 记录页边排除项的原文、page、kind、charStart/charEnd、bbox 与判定原因。区域框用于图示/旁注蓝框，sourceSpans 的逐行黄色框仍是精确文本来源。
+- 分区后的正文与图示可能在重建全文中重排，一个切片的来源区间也可能不连续；pageStart/pageEnd 从 sourceSpans 计算，不能用单个字符区间或大框替代逐段映射。
+- 原有切片顶层 `charStart/charEnd` 仍表示抽取/重建全文中的字符区间，与原页字符区间不同。聊天来源同时携带 `docId` 与 `provenance`；历史引用保持兼容。
 
 ---
 

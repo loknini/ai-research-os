@@ -18,7 +18,7 @@ PUBLIC_MODULES = (
     "scripts.citation_service",
     "scripts.formula_service",
     "scripts.summarize_paper",
-    "scripts.backfill_vec",
+    "scripts.build_faiss_index",
     "scripts.eval_rag_golden",
 )
 

@@ -1,3 +1,4 @@
+import type { RagRetrieval } from '@/types/rag'
 import { apiRequest } from '@/services/api'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
@@ -214,6 +215,7 @@ export function useChatController() {
 
   // 流式生成期间已返回的 RAG 来源（用于实时在正文中渲染引用角标）
   const [streamingRagSources, setStreamingRagSources] = useState<RagSource[]>([])
+  const [streamingRagRetrieval, setStreamingRagRetrieval] = useState<RagRetrieval | undefined>()
 
   // 知识增强（原 RAG 文档检索）：按会话持久化（存 conversation.metadata.rag 兼容旧键，显示为“知识增强”）
   const [ragEnabled, setRagEnabled] = useState(false)
@@ -368,6 +370,7 @@ export function useChatController() {
     setReasoningSteps([])
     setStreamingContent('')
     setStreamingRagSources([])
+    setStreamingRagRetrieval(undefined)
     setStreamPanelOpen(true)
 
     if (!currentConversationId) {
@@ -395,6 +398,7 @@ export function useChatController() {
       setStreamingContent(g.streamingContent)
       setReasoningSteps(g.reasoningSteps)
       setStreamingRagSources(g.ragSources || [])
+      setStreamingRagRetrieval(g.ragRetrieval)
       if (g.contextInfo) {
         const nextContext = { ...contextInfoRef.current, ...g.contextInfo }
         contextInfoRef.current = nextContext
@@ -901,7 +905,7 @@ export function useChatController() {
     drawerOpen, setDrawerOpen, activeMenuId, setActiveMenuId, sidebarWidth,
     isResizingSidebar, startResizeSidebar, resetSidebarWidth, contextInfo, ctxExpanded,
     setCtxExpanded, reasoningSteps, streamPanelOpen, setStreamPanelOpen,
-    streamingRagSources, ragEnabled, ragSourceIds, setRagSourceIds, ragSourcesList,
+    streamingRagSources, streamingRagRetrieval, ragEnabled, ragSourceIds, setRagSourceIds, ragSourcesList,
     ragPickerOpen, setRagPickerOpen, scrollRef, inputRef, toggleRag,
     createNewConversation, deleteConversation, startEditTitle, saveTitle, sendMessage,
     handleCancel, startEditMessage, regenerate, editMessage, switchBranch,

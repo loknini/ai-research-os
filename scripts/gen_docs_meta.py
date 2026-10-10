@@ -3,6 +3,7 @@
 import json
 import re
 import pathlib
+import ast
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 migrations_dir = ROOT / "scripts" / "db" / "migrations"
@@ -12,7 +13,15 @@ schema_text = "\n".join(path.read_text(encoding="utf-8") for path in migration_p
 core_text = core_path.read_text(encoding="utf-8")
 raw_tables = re.findall(r"CREATE TABLE IF NOT EXISTS\s+(\w+)", schema_text)
 # 只保留小写字母与下划线组成的表名，排除注释片段。
-tables = [t for t in raw_tables if re.match(r"^[a-z_]+$", t)]
+retired = set()
+for path in migration_paths:
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "RETIRED_TABLES"
+                for target in node.targets):
+            retired.update(ast.literal_eval(node.value))
+tables = list(dict.fromkeys(t for t in raw_tables
+                          if re.match(r"^[a-z_]+$", t) and t not in retired))
 space_m = re.search(r"SPACE_TABLES\s*=\s*\[(.*?)\]", core_text, re.S)
 space_tables = re.findall(r'"([^"]+)"', space_m.group(1)) if space_m else []
 
