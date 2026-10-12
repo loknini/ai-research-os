@@ -26,11 +26,18 @@ export function RagRetrievalMetrics({ retrieval }: { retrieval: RagRetrieval }) 
         检索耗时：{retrieval.elapsedMs} ms（{(retrieval.elapsedMs / 1000).toFixed(2)} 秒）
       </p>
       <p className="text-muted-foreground">
-        计时范围：后端检索全过程，包含查询嵌入；不含网络传输和回答生成。
+        计时范围：后端检索全过程，包含追问改写与查询嵌入；不含网络传输和回答生成。
         首次请求可能包含模型加载。
       </p>
       <p>向量检索方式：{BACKENDS[retrieval.denseBackend] || retrieval.denseBackend}</p>
       {retrieval.indexRefreshMs != null && <p>索引加载与刷新：{retrieval.indexRefreshMs.toFixed(1)} ms（包含在向量召回耗时中）</p>}
+      {!!retrieval.queryRewriteMs && <p>追问查询改写：{retrieval.queryRewriteMs.toFixed(1)} ms</p>}
+      {retrieval.queryEmbeddingDetails && <p>
+        查询嵌入：{retrieval.queryEmbeddingDetails.coldStart ? '模型冷启动' : '复用已加载模型'}
+        {' · '}加载/等待 {(retrieval.queryEmbeddingDetails.modelLoadMs ?? 0).toFixed(1)} ms
+        {' · '}分词与推理 {(retrieval.queryEmbeddingDetails.inferenceMs ?? 0).toFixed(1)} ms
+        {' · '}{retrieval.queryEmbeddingDetails.device} · 进程 {retrieval.queryEmbeddingDetails.workerPid}
+      </p>}
       {retrieval.vectorDegradedReason && <p className="text-amber-600">向量索引异常，已回退逐条计算：{retrieval.vectorDegradedReason}</p>}
       {retrieval.timingsMs && (
         <dl className="grid grid-cols-2 gap-x-4 gap-y-1 sm:grid-cols-3">
@@ -60,6 +67,10 @@ export function RagRetrievalDetails({ retrieval, citedRanks = [], showMetrics = 
       <div className="space-y-3 border-t border-border/50 p-3">
         {showMetrics && <RagRetrievalMetrics retrieval={retrieval} />}
         <p className="whitespace-pre-wrap break-words">检索问题：{retrieval.question}</p>
+        {retrieval.searchQuery && retrieval.searchQuery !== retrieval.question && <div>
+          <p className="whitespace-pre-wrap break-words">实际检索查询：{retrieval.searchQuery}</p>
+          <p className="text-muted-foreground">{retrieval.queryStrategy === 'rewritten' ? '已结合最近对话补全主题' : '查询改写不可用，使用最近用户主题与当前问题'}</p>
+        </div>}
         {retrieval.reason && <p className="text-amber-700 dark:text-amber-400">{retrieval.reason}</p>}
         <p className="text-muted-foreground break-all">
           {retrieval.embeddingModel && <>当前模型：{retrieval.embeddingModel} · </>}

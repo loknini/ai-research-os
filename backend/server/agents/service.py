@@ -287,14 +287,14 @@ def _safe_params(arguments) -> dict:
 
 
 def _load_agent_tools():
-    """懒加载 Chat Agent 的工具清单与执行器（复用同一套 TOOLS / execute_tool）。
+    """从全局注册表加载 Agent 能力，不受普通 Chat 工具范围限制。
 
     返回 (tools, execute_tool)；独立 CLI 运行（后端不可达）时退化为 (None, None)，
     角色退化为纯文本调用，保持向后兼容。
     """
     try:
-        from scripts.chat_agent_stream import TOOLS, execute_tool
-        return (TOOLS or None), execute_tool
+        from ..tool_registry import get_tools, execute
+        return (get_tools() or None), execute
     except Exception:
         return None, None
 
@@ -309,7 +309,7 @@ def run_role(
 ) -> Generator[Dict[str, Any], None, None]:
     """执行单个角色，产出 start / progress / complete 事件流。
 
-    启用工具时走「ReAct 循环」：携带与 Chat Agent 相同的 TOOLS 列表，模型可
+    启用工具时走「ReAct 循环」：从注册表加载工具并按节点白名单过滤，模型可
     调用 ``web_search`` / ``arxiv_reader`` 等技能，结果回灌后继续推理，直到
     产出最终回答或达到最大轮次（防止无限循环）。``space_id`` 沿调用链透传给
     工具执行器，保证写入型工具按空间隔离落库。
@@ -356,6 +356,9 @@ def run_role(
             allowed = set(node_spec.get("allowedTools") or [])
             tools = [tool for tool in (tools or [])
                      if tool.get("function", {}).get("name") in allowed] or None
+    available_tool_names = {
+        tool.get("function", {}).get("name") for tool in (tools or [])
+    }
 
     # 安全上限 + 上下文预算（环境变量可调；压缩替代粗暴截断）
     MAX_TOOL_ROUNDS = int(os.environ.get("AGENT_MAX_TOOL_ROUNDS", "8"))
@@ -403,6 +406,13 @@ def run_role(
             for call in tool_calls_this_round:
                 name = call.get("name") or ""
                 params = _safe_params(call.get("arguments"))
+
+                # 不仅限制传给模型的 schema，也在执行前检查节点能力。
+                if name not in available_tool_names:
+                    result = {"success": False, "blocked": True,
+                              "message": f"工具 {name} 不在当前 Agent 节点的允许范围内"}
+                    results.append((call.get("id", ""), name, result, params))
+                    continue
 
                 # —— 工具审批：敏感/危险工具需要审批时暂停，等待消费方决策 ——
                 need_approval, policy = tool_needs_approval(name, mode=approval_mode)

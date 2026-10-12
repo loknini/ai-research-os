@@ -32,19 +32,21 @@ export function RagProvenance({ provenance }: { provenance?: Provenance | null }
   )
 }
 
-export function RagOriginalButton({ docId, fileType, pageStart, provenance, building = false }: {
+export function RagOriginalButton({ docId, attachmentId, conversationId, fileType, pageStart, provenance, building = false }: {
   docId?: string
+  attachmentId?: string
+  conversationId?: string
   fileType: string
   pageStart: number
   provenance?: Provenance | null
   building?: boolean
 }) {
   const [open, setOpen] = useState(false)
-  if (!docId || fileType !== 'pdf') return null
+  if ((!docId && !(attachmentId && conversationId)) || fileType !== 'pdf') return null
   return <>
     <button type="button" className="text-xs text-primary underline" onClick={() => setOpen(true)}>打开原文 · PDF 第 {pageStart} 页</button>
     {open && <Suspense fallback={<p role="status" className="text-xs">正在加载原文预览…</p>}>
-      <RagPdfPreview docId={docId} initialPage={pageStart} provenance={provenance} building={building} onClose={() => setOpen(false)} />
+      <RagPdfPreview docId={docId} attachmentId={attachmentId} conversationId={conversationId} initialPage={pageStart} provenance={provenance} building={building} onClose={() => setOpen(false)} />
     </Suspense>}
   </>
 }

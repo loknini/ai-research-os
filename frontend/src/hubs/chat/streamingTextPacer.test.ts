@@ -4,27 +4,21 @@ import { StreamingTextPacer } from './streamingTextPacer'
 describe('StreamingTextPacer', () => {
   afterEach(() => vi.useRealTimers())
 
-  it('spreads a coalesced response over separate timer frames', async () => {
+  it('coalesces bursts once and displays all received text without typing delay', async () => {
     vi.useFakeTimers()
     const flushed: string[] = []
-    const pacer = new StreamingTextPacer((text) => flushed.push(text), {
-      intervalMs: 20,
-      minCharsPerFlush: 4,
-      maxDrainFrames: 4,
-    })
-
-    pacer.push('abcdefghijklmnopqrstuvwxyz')
+    const pacer = new StreamingTextPacer(text => flushed.push(text))
+    pacer.push('a'.repeat(1000))
+    pacer.push('????')
+    await vi.advanceTimersByTimeAsync(49)
     expect(flushed).toEqual([])
-
-    await vi.advanceTimersByTimeAsync(20)
-    expect(flushed).toHaveLength(1)
-    expect(flushed.join('').length).toBeLessThan(26)
-
-    const drained = pacer.drain()
-    await vi.runAllTimersAsync()
-    await drained
-    expect(flushed.join('')).toBe('abcdefghijklmnopqrstuvwxyz')
-    expect(flushed.length).toBeGreaterThan(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(flushed).toEqual(['a'.repeat(1000) + '????'])
+    expect(vi.getTimerCount()).toBe(0)
+    pacer.push('last delta')
+    await pacer.drain()
+    expect(flushed[1]).toBe('last delta')
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('flushes immediately at semantic boundaries', () => {

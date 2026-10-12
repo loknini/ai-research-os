@@ -7,8 +7,10 @@ import { useToast } from '@/components/ui/toast'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import type {
   ChatContentPart,
+  ChatSkill,
   ChatContextInfo,
   Conversation,
+  ExpertSnapshot,
   Message,
   RagSource,
   ReasoningStep,
@@ -21,8 +23,11 @@ import {
   fetchConversations,
   switchBranchAPI,
   updateConversationAPI,
+  summarizeConversationTitleAPI,
 } from '../services/chatApi'
 import { chatGenerationManager } from '../services/chatGenerationManager'
+import { useFollowOutput } from './useFollowOutput'
+import { useChatAttachments } from './useChatAttachments'
 import type { GenPhase } from '../services/chatGenerationManager'
 import {
   addTokenUsage,
@@ -32,8 +37,11 @@ import {
 } from '../messageUtils'
 import { useAppStore } from '@/stores/appStore'
 
+const EMPTY_SOURCES: RagSource[] = []
+
 export function useChatController() {
   const { showToast } = useToast()
+  const titleRequestsRef = useRef(new Set<string>())
   const { showConfirm, ConfirmDialogComponent } = useConfirmDialog()
   const navigate = useNavigate()
   const scrollRef = useRef<HTMLDivElement>(null)
@@ -67,8 +75,14 @@ export function useChatController() {
   // 始终指向最新 currentConversation 的 ref（persist 回调里读取，避免闭包拿到旧值）
   const currentConvRef = useRef<Conversation | null>(null)
   currentConvRef.current = currentConversation
-  // 已同步过 RAG 设置的会话 id（仅在切换会话时重新同步，避免 toggle 自身写回触发循环）
-  const lastRagSyncId = useRef<string | null>(null)
+  const onExpertSaved = useCallback((id: string, snapshot: ExpertSnapshot) => {
+    setCurrentConversation((previous) => previous?.id === id
+      ? { ...previous, metadata: { ...previous.metadata, expert: snapshot } } : previous)
+    setConversations((previous) => previous.map((conversation) => conversation.id === id
+      ? { ...conversation, metadata: { ...conversation.metadata, expert: snapshot } } : conversation))
+  }, [])
+  // 最近已加载/写回的 RAG 设置；专家或上下文变更不应重置用户选择。
+  const lastRagSync = useRef<{ id: string; signature: string } | null>(null)
   // 当前会话 ID 的 ref（persist effect 读取，避免把 currentConversationId 加入依赖）
   const currentConvIdRef = useRef<string | null>(null)
   currentConvIdRef.current = currentConversationId
@@ -85,7 +99,8 @@ export function useChatController() {
 
   // 输入内容
   const [input, setInput] = useState('')
-  const [pendingImages, setPendingImages] = useState<ChatContentPart[]>([])
+  const [selectedSkill, setSelectedSkill] = useState<ChatSkill | null>(null)
+  const attachments = useChatAttachments(currentConversationId)
 
   // 是否正在生成回复
   const [isGenerating, setIsGenerating] = useState(false)
@@ -322,6 +337,17 @@ export function useChatController() {
 
   // 初始加载会话列表
   useEffect(() => {
+    const onTitleUpdated = (event: Event) => {
+      const { conversationId, title } = (event as CustomEvent<{ conversationId: string; title: string }>).detail
+      setConversations((previous) => previous.map((conversation) =>
+        conversation.id === conversationId ? { ...conversation, title } : conversation))
+      setCurrentConversation((previous) => previous?.id === conversationId ? { ...previous, title } : previous)
+    }
+    window.addEventListener('chat-title-updated', onTitleUpdated)
+    return () => window.removeEventListener('chat-title-updated', onTitleUpdated)
+  }, [])
+
+  useEffect(() => {
     void loadConversations()
   }, [loadConversations])
 
@@ -397,12 +423,14 @@ export function useChatController() {
       }
       setStreamingContent(g.streamingContent)
       setReasoningSteps(g.reasoningSteps)
-      setStreamingRagSources(g.ragSources || [])
+      setStreamingRagSources(g.ragSources || EMPTY_SOURCES)
       setStreamingRagRetrieval(g.ragRetrieval)
       if (g.contextInfo) {
         const nextContext = { ...contextInfoRef.current, ...g.contextInfo }
-        contextInfoRef.current = nextContext
-        setContextInfo(nextContext)
+        if (JSON.stringify(nextContext) !== JSON.stringify(contextInfoRef.current)) {
+          contextInfoRef.current = nextContext
+          setContextInfo(nextContext)
+        }
       }
       if (!isRunning && !flushing) {
         flushing = true
@@ -440,9 +468,8 @@ export function useChatController() {
         // restore the old metadata while the effect's PUT is still pending.
         if (contextInfoRef.current) {
           try {
-            const existingMetadata = currentConvRef.current?.metadata || {}
             await updateConversationAPI(currentConversationId, {
-              metadata: { ...existingMetadata, context: contextInfoRef.current },
+              metadata: { context: contextInfoRef.current },
             })
           } catch (err) {
             console.error('Failed to persist token usage:', err)
@@ -468,15 +495,20 @@ export function useChatController() {
   // 切换会话时，从会话 metadata 恢复 RAG/上下文设置；本地即时估算兜底
   useEffect(() => {
     if (!currentConversation) {
-      lastRagSyncId.current = null
+      lastRagSync.current = null
       contextInfoRef.current = null
       setContextInfo(null)
       return
     }
     const ragMeta = currentConversation.metadata?.rag
-    lastRagSyncId.current = currentConversation.id
-    setRagEnabled(ragMeta?.enabled ?? false)
-    setRagSourceIds(ragMeta?.sourceIds ?? [])
+    const enabled = ragMeta?.enabled ?? false
+    const sourceIds = ragMeta?.sourceIds ?? []
+    const signature = JSON.stringify({ enabled, sourceIds })
+    if (lastRagSync.current?.id !== currentConversation.id || lastRagSync.current.signature !== signature) {
+      lastRagSync.current = { id: currentConversation.id, signature }
+      setRagEnabled(enabled)
+      setRagSourceIds(sourceIds)
+    }
     const ctxMeta = (currentConversation.metadata as any)?.context
     if (ctxMeta?.estimated_tokens) {
       contextInfoRef.current = ctxMeta
@@ -494,54 +526,27 @@ export function useChatController() {
   // RAG 设置变更时持久化到会话 metadata（跳过同步触发的变更以避免循环）
   useEffect(() => {
     const convId = currentConvIdRef.current
-    if (!convId) return
-    if (lastRagSyncId.current === convId) {
-      // 同步触发的变更，跳过持久化
-      lastRagSyncId.current = null
-      return
-    }
+    if (!convId || currentConvRef.current?.id !== convId || lastRagSync.current?.id !== convId) return
+    const rag = { enabled: ragEnabled, sourceIds: ragSourceIds }
+    const signature = JSON.stringify(rag)
+    if (lastRagSync.current.signature === signature) return
+    lastRagSync.current = { id: convId, signature }
+    // 同步本地会话元数据，后续应用专家快照时继续保留刚选择的来源。
+    setCurrentConversation((previous) => previous?.id === convId
+      ? { ...previous, metadata: { ...previous.metadata, rag } } : previous)
     // 用户操作触发的变更，写回会话 metadata
-    const existingMeta = currentConvRef.current?.metadata || {}
     updateConversationAPI(convId, {
       metadata: {
-        ...existingMeta,
-        rag: { enabled: ragEnabled, sourceIds: ragSourceIds },
+        rag,
       },
     })
   }, [ragEnabled, ragSourceIds])
 
-  // 上下文估算持久化：每次流式 context 事件更新后写回 metadata，绑定对话
-  useEffect(() => {
-    const convId = currentConvIdRef.current
-    if (!convId || !contextInfo) return
-    const existingMeta = currentConvRef.current?.metadata || {}
-    const prevCtx = (existingMeta as any)?.context
-    if (JSON.stringify(prevCtx || {}) === JSON.stringify(contextInfo)) return
-    updateConversationAPI(convId, {
-      metadata: { ...existingMeta, context: contextInfo } as any,
-    })
-  }, [contextInfo])
+  // 流式上下文只更新界面；生成完成时由上面的 sync 一次持久化后再加载详情。
 
   // 自动滚动到底部
-  const scrollToBottom = useCallback(() => {
-    const root = scrollRef.current
-    if (!root) return
-    // shadcn ScrollArea 的 ref 指向 Root，真正可滚动的是内部 Viewport
-    const viewport = root.querySelector<HTMLDivElement>('[data-radix-scroll-area-viewport]')
-    const target = viewport || root
-    target.scrollTop = target.scrollHeight
-  }, [])
+  useFollowOutput(scrollRef, currentConversationId, currentConversation?.messages, streamingContent)
 
-  useEffect(() => {
-    scrollToBottom()
-  }, [currentConversation?.messages, streamingContent, scrollToBottom])
-
-  // 打开对话/切换对话后，确保滚到最新消息
-  useEffect(() => {
-    scrollToBottom()
-  }, [currentConversationId, scrollToBottom])
-
-  // 自动聚焦输入框（四宫格空状态也可直接输入）
   useEffect(() => {
     if (inputRef.current && !isGenerating) {
       inputRef.current.focus()
@@ -663,13 +668,17 @@ export function useChatController() {
   // 发送防重入锁：state 异步atch不上同 tick 连击（manager 锁只保生成不保气泡），
   // 用 ref 做同步互斥；发起生成后即放行，由 isGenerating + manager 锁接管后续。
   const sendingRef = useRef(false)
+  const sendingController = useRef<AbortController | null>(null)
+  useEffect(() => () => sendingController.current?.abort(), [])
 
   // 发送消息
   const sendMessage = useCallback(async () => {
     if (sendingRef.current) return
     const text = input.trim()
-    if ((!text && pendingImages.length === 0) || isGenerating) return
+    if ((!text && attachments.drafts.length === 0) || isGenerating || attachments.processing) return
     sendingRef.current = true
+    const activeSend = new AbortController()
+    sendingController.current = activeSend
     // 乐观置位：按钮立刻禁用 + 思考提示秒出，不再等首个 SSE 事件
     setIsGenerating(true)
 
@@ -691,17 +700,23 @@ export function useChatController() {
         }
       }
 
-      // 构造多模态 content：有图片时组装 [text?, ...image_url]，无图时保持纯文本（向后兼容）
+      activeSend.signal.throwIfAborted()
+      const prepared = await attachments.prepare(targetId)
+      activeSend.signal.throwIfAborted()
+      const pendingImages = prepared.images
+      const messageText = text || (prepared.attachments.length ? '请概括附件的主要内容。' : '')
+      // PDF 以会话附件 ID 关联，图片仍使用多模态 content。
       const content: string | ChatContentPart[] =
         pendingImages.length > 0
-          ? [...(text ? [{ type: 'text' as const, text }] : []), ...pendingImages]
-          : text
+          ? [...(messageText ? [{ type: 'text' as const, text: messageText }] : []), ...pendingImages]
+          : messageText
 
       const userMessage: Message = {
         id: generateId(),
         role: 'user',
         content,
         timestamp: Date.now(),
+        metadata: { ...(selectedSkill ? { skill: selectedSkill } : {}), attachments: prepared.attachments },
       }
 
       // 保存用户消息到后端：失败只警告（15s 超时），照常进入生成；
@@ -713,27 +728,14 @@ export function useChatController() {
         showToast('消息存档失败，仍继续生成（刷新后该条可能缺失）', 'error')
       }
 
+      activeSend.signal.throwIfAborted()
       // 更新本地状态
       const updatedMessages = [...(targetConversation?.messages || []), userMessage]
       setCurrentConversation({ ...targetConversation, messages: updatedMessages })
 
-      // 如果是第一条用户消息，更新标题：fire-and-forget，不阻塞生成启动
-      // （历史事故：后端慢时该请求 hang 住整条发送链，表现为气泡已出、输入框没清、生成没开始）。
-      const isFirstUserMessage = updatedMessages.filter((m) => m.role === 'user').length === 1
-      if (isFirstUserMessage) {
-        const titleBase = text || '图片消息'
-        const newTitle = titleBase.slice(0, 20) + (titleBase.length > 20 ? '...' : '')
-        updateConversationAPI(targetId, { title: newTitle }).then((ok) => {
-          if (ok) {
-            setConversations((prev) =>
-              prev.map((c) => (c.id === targetId ? { ...c, title: newTitle } : c))
-            )
-          }
-        }).catch((e) => console.error('update title failed:', e))
-      }
-
       setInput('')
-      setPendingImages([])
+      setSelectedSkill(null)
+      attachments.clear()
 
       // 复用核心流式生成逻辑；四宫格新建时优先用新建会话的 metadata（已同步全量源），避免首条无增强
       let rag: { enabled: boolean; sourceIds: string[] } | undefined
@@ -747,7 +749,12 @@ export function useChatController() {
       // 发起即放行 ref（后续由 isGenerating + manager 锁接管），再等待生成结束
       sendingRef.current = false
       await startPromise
+    } catch (caught) {
+      if (!(caught instanceof Error && caught.name === 'AbortError')) {
+        showToast(caught instanceof Error ? caught.message : '附件或消息发送失败', 'error')
+      }
     } finally {
+      if (sendingController.current === activeSend) sendingController.current = null
       sendingRef.current = false
       // 生成根本没启动起来（start 抛错）才兜底复位；正常生成中由订阅同步保持 true
       const g = chatGenerationManager.getActive(targetId ?? '')
@@ -756,13 +763,15 @@ export function useChatController() {
         setGenPhase(null)
       }
     }
-  }, [input, pendingImages, isGenerating, currentConversationId, currentConversation,
+  }, [input, selectedSkill, attachments, isGenerating, currentConversationId, currentConversation,
     createNewConversation, ragEnabled, ragSourceIds, showToast])
 
   // 取消当前生成（发送键在生成中变为 Stop；manager  abort 流并丢弃半成品）
   const handleCancel = useCallback(() => {
+    sendingController.current?.abort()
+    attachments.cancel()
     if (currentConversationId) chatGenerationManager.cancel(currentConversationId)
-  }, [currentConversationId])
+  }, [currentConversationId, attachments])
 
   // 进入/退出某条消息的内联编辑态（仅用于「编辑最新提问」）
   const startEditMessage = useCallback((message: Message) => {
@@ -810,6 +819,7 @@ export function useChatController() {
       content: trimmedContent,
       timestamp: Date.now(),
       parentId: target.parentId || null,
+      metadata: { ...target.metadata },
     }
     await addMessageAPI(currentConversationId, newUserMessage)
 
@@ -844,27 +854,6 @@ export function useChatController() {
     [sendMessage]
   )
 
-  // 选择图片 -> 读取为 base64 data URI，作为多模态 content 暂存
-  const handleImageSelect = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files
-    if (!files || files.length === 0) return
-    Array.from(files).forEach((file) => {
-      if (!file.type.startsWith('image/')) return
-      const reader = new FileReader()
-      reader.onload = () => {
-        const url = reader.result as string
-        setPendingImages((prev) => [...prev, { type: 'image_url', image_url: { url } }])
-      }
-      reader.readAsDataURL(file)
-    })
-    e.target.value = ''  // 允许重复选择同一文件
-  }, [])
-
-  // 移除已选图片
-  const removeImage = useCallback((idx: number) => {
-    setPendingImages((prev) => prev.filter((_, i) => i !== idx))
-  }, [])
-
   // 复制消息内容
   const copyMessage = useCallback(
     async (content: string, id: string) => {
@@ -878,6 +867,24 @@ export function useChatController() {
     },
     [showToast]
   )
+
+  const summarizeConversationTitle = useCallback(async (id: string) => {
+    if (titleRequestsRef.current.has(id)) return
+    titleRequestsRef.current.add(id)
+    try {
+      const title = await summarizeConversationTitleAPI(id, true)
+      if (title) {
+        window.dispatchEvent(new CustomEvent('chat-title-updated', { detail: { conversationId: id, title } }))
+        showToast('对话标题已提炼', 'success')
+      } else {
+        showToast('会话内容或标题已变化，请重新提炼', 'error')
+      }
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '标题提炼失败，请稍后重试', 'error')
+    } finally {
+      titleRequestsRef.current.delete(id)
+    }
+  }, [showToast])
 
   // 派生：当前对话最新分支点的版本提示（用于顶部栏显示"第 X / N 个版本"）
   const branchTip = useMemo(() => {
@@ -897,8 +904,9 @@ export function useChatController() {
   }, [currentConversation?.messages])
 
   return {
-    showConfirm, ConfirmDialogComponent, conversations, currentConversation, isLoading,
-    currentConversationId, setCurrentConversationId, input, setInput, pendingImages,
+    showConfirm, ConfirmDialogComponent, conversations, currentConversation, isLoading, onExpertSaved,
+    currentConversationId, setCurrentConversationId, input, setInput, attachments,
+    selectedSkill, setSelectedSkill,
     isGenerating, genPhase, genElapsed, streamingContent, editingId, setEditingId,
     editTitle, setEditTitle, contextMenu, setContextMenu, copiedId, editingMessageId,
     setEditingMessageId, editBuffer, setEditBuffer, sidebarCollapsed, setSidebarCollapsed,
@@ -907,8 +915,8 @@ export function useChatController() {
     setCtxExpanded, reasoningSteps, streamPanelOpen, setStreamPanelOpen,
     streamingRagSources, streamingRagRetrieval, ragEnabled, ragSourceIds, setRagSourceIds, ragSourcesList,
     ragPickerOpen, setRagPickerOpen, scrollRef, inputRef, toggleRag,
-    createNewConversation, deleteConversation, startEditTitle, saveTitle, sendMessage,
+    createNewConversation, deleteConversation, startEditTitle, saveTitle, summarizeConversationTitle, sendMessage,
     handleCancel, startEditMessage, regenerate, editMessage, switchBranch,
-    handleKeyDown, handleImageSelect, removeImage, copyMessage, branchTip, navigate
+    handleKeyDown, copyMessage, branchTip, navigate
   }
 }

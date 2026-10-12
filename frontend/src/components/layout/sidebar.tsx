@@ -15,7 +15,17 @@ const COLLAPSED_WIDTH = 72
 const AUTO_COLLAPSE_THRESHOLD = 110
 
 export function Sidebar() {
-  const { isConnected, isConnecting, sidebarCollapsed, sidebarWidth, toggleSidebar, setSidebarCollapsed, setSidebarWidth } = useAppStore()
+  const { isConnected, isConnecting, sidebarCollapsed: preferredCollapsed, sidebarWidth, toggleSidebar, setSidebarCollapsed, setSidebarWidth } = useAppStore()
+  const [narrowScreen, setNarrowScreen] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches)
+  const sidebarCollapsed = preferredCollapsed || narrowScreen
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 767px)')
+    const onChange = () => setNarrowScreen(media.matches)
+    media.addEventListener('change', onChange)
+    onChange()
+    return () => media.removeEventListener('change', onChange)
+  }, [])
   const [isResizing, setIsResizing] = useState(false)
   const startXRef = useRef(0)
   const startWidthRef = useRef(sidebarWidth)
@@ -83,7 +93,7 @@ export function Sidebar() {
   return (
     <aside
       className={cn(
-        'relative flex flex-col h-screen border-r border-border/50 glass transition-[width] duration-200 ease-out select-none',
+        'relative flex flex-col shrink-0 h-screen border-r border-border/50 glass transition-[width] duration-200 ease-out select-none',
         isResizing && 'transition-none'
       )}
       style={{ width: currentWidth }}
@@ -117,7 +127,7 @@ export function Sidebar() {
             variant="ghost"
             size="icon"
             className={cn(
-              'h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground shrink-0',
+              'hidden md:inline-flex h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground shrink-0',
               sidebarCollapsed && 'h-8 w-8'
             )}
             onClick={toggleSidebar}
@@ -146,7 +156,7 @@ export function Sidebar() {
               <NavLink
                 key={item.id}
                 to={item.path}
-                title={sidebarCollapsed ? `${item.name} · ${item.description}` : undefined}
+                title={sidebarCollapsed ? item.name : undefined}
                 className={({ isActive }) =>
                   cn(
                     'flex items-center rounded-lg transition-colors group',
@@ -161,7 +171,6 @@ export function Sidebar() {
                 {!sidebarCollapsed && (
                   <div className="flex-1 min-w-0">
                     <div className="font-medium truncate">{item.name}</div>
-                    <div className="text-xs opacity-70 truncate">{item.description}</div>
                   </div>
                 )}
               </NavLink>
@@ -234,7 +243,7 @@ export function Sidebar() {
       </div>
 
       {/* Resize handle */}
-      <div
+      {!narrowScreen && <div
         className="absolute top-0 right-0 h-full w-3 cursor-col-resize z-10 flex justify-end group"
         onMouseDown={(e) => handleResizeStart(e.clientX)}
         onTouchStart={(e) => {
@@ -246,7 +255,7 @@ export function Sidebar() {
         aria-orientation="vertical"
       >
         <div className="w-[3px] h-full bg-transparent group-hover:bg-primary/30 transition-colors" />
-      </div>
+      </div>}
     </aside>
   )
 }

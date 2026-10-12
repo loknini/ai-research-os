@@ -19,6 +19,8 @@ REQUIRED_TABLES = frozenset(
         "experiment_runs",
         "version_history",
         "conversations",
+        "chat_expert_templates",
+        "chat_attachments",
         "chat_messages",
         "agent_sessions",
         "agent_messages",
@@ -52,6 +54,8 @@ REQUIRED_COLUMNS = {
     "papers": {"space_id", "arxiv_id", "bibtex"},
     "cron_jobs": {"space_id", "job_type", "payload"},
     "conversations": {"space_id", "current_leaf_id", "metadata"},
+    "chat_expert_templates": {"space_id", "config", "updated_at"},
+    "chat_attachments": {"space_id", "conversation_id", "file_name", "page_count"},
     "chat_messages": {"space_id", "parent_id"},
     "agent_runs": {"space_id", "team_id", "run_kind", "lease_owner"},
     "rag_sources": {
@@ -90,6 +94,12 @@ async def validate_schema(
         schema_version = int(version_row[0])
     required_tables = set(REQUIRED_TABLES)
     required_columns = dict(REQUIRED_COLUMNS)
+    if schema_version < 8:
+        required_tables.discard("chat_attachments")
+        required_columns.pop("chat_attachments")
+    if schema_version < 7:
+        required_tables.discard("chat_expert_templates")
+        required_columns.pop("chat_expert_templates")
     if schema_version < 6:
         required_tables.difference_update({"rag_faiss_state", "rag_faiss_changes"})
         required_tables.add("rag_vec_meta")

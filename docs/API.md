@@ -177,8 +177,16 @@ DAG 运行还会发送 `node_queued` / `node_start` / `node_complete` / `node_fa
 |---|---|---|
 | POST | `/api/chat/completions` | ReAct 流式对话 |
 | POST | `/api/chat/completions/stream` | 同上，别名，共用 handler |
+| POST | `/api/chat/conversations/{id}/attachments` | multipart `file` 上传 PDF；25 MB / 200 页，会话最多 20 份；返回 `attachment` 元数据，422 表示无法解析（含加密/扫描版） |
+| GET | `/api/chat/conversations/{id}/attachments/{attachment_id}/file` | 当前空间、会话内的 PDF 原文，供预览页码与坐标定位 |
+| DELETE | `/api/chat/conversations/{id}/attachments/{attachment_id}` | 移除未被消息引用的上传附件；已引用返回 409，随会话删除统一清理 |
+| GET | `/api/chat/commands` | 当前已启用且 Chat 可手动调用的技能；可选 `conversationId` 按会话专家工具子集过滤，同空间会话可读，其他空间或不存在的会话返回 404，无需管理员权限 |
 
-**空间语义特例**：缺 `X-Space-Key` 时不报 400，静默回落 `__default__`。
+请求可包含 `skill: {"name":"web_search"}` 或 `skill: {"name":"arxiv_reader"}`，查询内容使用最新用户消息的正文。后端映射关键词、网页链接、arXiv ID/链接为技能参数；结构化选择与手动 `/skill` 共用权限校验，并跳过本轮自动 RAG。空查询返回 400。用户消息的 `metadata.skill` 用于保存标签，历史技能不会自动进入下一轮请求。
+
+空间键通过 `get_space_id` 解析。命令列表只提供 `name/command/title/description/argumentHint/example/template`，不返回技能路径或执行配置。命令目录和执行范围共用过滤逻辑，技能启停在下一次读取时生效。
+
+请求可包含 `attachment_ids: ["uuid", ...]`（最多 20），必须同时有 `conversationId`。每个 ID 校验当前空间与会话归属，不匹配返回 404。前端仅从当前消息分支的用户消息 `metadata.attachments` 收集 ID；图片继续使用 `image_url`。有 PDF 的请求以会话附件为证据范围，跳过全局 RAG；解析和有界关键词检索不触发全库索引或嵌入，短文完整提供，长文按问题与最近对话选片段。返回引用增加 `attachmentId/conversationId`，页码和坐标沿用 `provenance`。
 
 **协议：SSE**（`Content-Type: text/event-stream`，每帧为 `data: <JSON>\n\n`）
 
@@ -189,8 +197,8 @@ DAG 运行还会发送 `node_queued` / `node_start` / `node_complete` / `node_fa
 | `tool_result` | 工具执行结果 |
 | `context` | `{estimated_tokens, limit, compressed}`，前端据此显示上下文占用 |
 | `error` | 错误信息 |
-| `rag_sources` | 命中引用（仅 `rag_enabled` 且实际引用时） |
-| `rag_retrieval` | 本次完整检索快照：问题、Top-K 命中正文与 ID、召回/融合分数、耗时、模型、候选数及降级原因；在生成回答前发送，独立于实际引用，随 assistant 消息 metadata 保存 |
+| `rag_sources` | 实际引用的全局文档或会话 PDF；附件模式 `mode=attachments`，与全局 `rag_enabled` 独立 |
+| `rag_retrieval` | 本次完整检索快照：原问题 `question`、实际查询 `searchQuery`、追问改写策略 `queryStrategy` 与耗时 `queryRewriteMs`，Top-K 正文与 ID、召回/融合分数、总耗时（含改写）、模型及降级原因；`queryEmbeddingDetails` 可记录冷启动、加载/等待、推理耗时、设备和进程号。生成回答前发送，独立于引用，随 assistant 消息 metadata 保存；旧快照兼容缺少新增字段 |
 
 流末尾输出 `data: [DONE]`。前端解析器同时兼容早期无 `data:` 前缀的历史格式。
 
@@ -268,13 +276,24 @@ DAG 运行还会发送 `node_queued` / `node_start` / `node_complete` / `node_fa
 | GET | `/api/conversations` | 列表 |
 | POST | `/api/conversations` | 创建（可带初始 messages） |
 | GET | `/api/conversations/{id}` | 详情 |
-| PUT | `/api/conversations/{id}` | 更新 title / updatedAt |
+| PUT | `/api/conversations/{id}` | 更新 title / updatedAt；metadata 按字段合并，expert 由专用接口维护 |
+| POST | `/api/conversations/{id}/summarize-title` | 从当前问答提炼主题标题，`force=true` 手动重命名 |
+| GET | `/api/conversations/expert-templates` | 内置只读模板与当前空间自定义模板列表 |
+| POST | `/api/conversations/expert-templates` | 创建当前空间的自定义专家模板 |
+| PUT | `/api/conversations/expert-templates/{template_id}` | 更新自定义模板，不改变会话快照 |
+| DELETE | `/api/conversations/expert-templates/{template_id}` | 删除自定义模板，已有快照保留 |
+| PUT | `/api/conversations/{id}/expert` | `{templateId?, config?}` 保存本会话专家配置副本 |
 | DELETE | `/api/conversations/{id}` | 删除（级联删消息） |
 | GET | `/api/conversations/{id}/messages` | 消息列表 |
 | POST | `/api/conversations/{id}/messages/delete-after` | 删除锚点后的消息，并把当前分支叶子指回锚点 |
 | PUT | `/api/conversations/{id}/messages/{message_id}` | 编辑消息内容 |
 | POST | `/api/conversations/{id}/messages` | 追加消息 |
 | POST | `/api/conversations/{id}/switch-branch/{message_id}` | 切换到包含指定消息的分支 |
+
+专家 config 字段：`name`（1–60 字符）、`domain`（≤160）、`instructions`（≤8000）、
+`language`（auto/zh/en）、`style`（balanced/concise/detailed/socratic）、`toolNames`（null=默认，空数组=禁用）。
+模板写接口直接接收 config；会话接口只给 templateId 时复制模板，提供 config 时保存编辑后的完整配置。
+Chat 请求可携带 `conversationId`，后端按当前空间读取专家快照；其他空间的 ID 返回 404。
 
 ---
 

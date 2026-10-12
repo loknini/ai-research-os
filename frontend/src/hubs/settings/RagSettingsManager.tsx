@@ -540,7 +540,7 @@ export default function RagSettingsManager() {
 
       <p className="text-xs text-muted-foreground flex items-center gap-1">
         <CheckCircle2 className="w-3.5 h-3.5" />
-        问答检索请在 Chat Hub 中开启「知识增强」，可在消息下方查看本次检索详情与引用片段。
+        问答检索请在 Chat Hub 中开启「知识增强」，引用片段显示在消息下方，检索详情可按需点击查看。
       </p>
     </div>
   )

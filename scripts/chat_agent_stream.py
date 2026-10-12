@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-AI 聊天 Agent - 流式输出版本（使用原生 OpenAI function calling）
+普通 Chat 工具适配与流式 CLI（使用原生 OpenAI function calling）
 
 通过 stdout 输出 SSE 格式的数据。
 
 本模块：
   * 导出 ``SYSTEM_PROMPT``（系统提示词，不再包含 <tool>...</tool> 正则格式）
-  * 导出 ``TOOLS``（OpenAI 函数调用格式的工具描述列表）
+  * 导出 ``get_chat_tools()``（当前 Chat 清单；``TOOLS`` 保留历史兼容快照）
   * 导出 ``execute_tool(tool_name, parameters, space_id=None)``（正确的工具执行器，支持空间隔离）
   * 提供 ``stream_chat(messages)``（CLI / 遗留路径），使用原生 function calling
 
 后端路由 ``backend/server/routers/chat.py`` 直接复用 ``SYSTEM_PROMPT`` /
-``TOOLS`` / ``execute_tool``，并通过 ``backend.server.llm.LLMClient.stream_llm``
+``get_chat_tools`` / ``execute_tool``，并通过 ``backend.server.llm.LLMClient.stream_llm``
 完成可配置的流式调用与工具执行。
 """
 
@@ -45,27 +45,39 @@ except Exception:  # pragma: no cover - 独立 CLI 回退
     def invoke_skill(name, params, space_id="__default__"):
         return {"success": False, "error": "skills_bridge 不可用"}
 
-# 工具注册表（插件化 + 审批策略）：后端可达时 TOOLS / execute_tool 全部委托给
-# 注册表；独立 CLI 不可达时退化为下方静态实现（无审批，保持向后兼容）。
+# 普通 Chat 使用独立能力清单；Agent 直接从全局注册表加载自己的工具。
 try:  # pragma: no cover - 后端可达时走此分支
-    from backend.server.tool_registry import (
-        execute as _registry_execute,
-        get_tools as _registry_tools,
+    from backend.server.services.chat_tools import (
+        execute_chat_tool as _chat_execute,
+        get_chat_tools as _chat_tools,
     )
 
     _HAS_REGISTRY = True
 except Exception:  # pragma: no cover - 独立 CLI 回退
     _HAS_REGISTRY = False
 
-# 系统提示词（使用原生 function calling，不再使用 <tool>...</tool> 正则格式）
-SYSTEM_PROMPT = """你是 AI Research OS 的智能助手，专门帮助研究人员管理论文、任务、项目和实验。
+# 自定义系统提示及技能指引也必须遵守普通 Chat 的能力边界。
+CHAT_BOUNDARY_PROMPT = """## 普通 Chat 的能力边界
+你负责问答、解释、代码示例、资料检索，以及用户明确要求的笔记/任务/项目创建。
+“用 NumPy 实现 PCA”等编程请求默认只需提供代码与解释，不代表要求在本机运行。
+不得运行代码、修改本机文件、自动开展多步骤工作流，也不得用技能绕过工具范围。
+只有用户明确要求创建或保存对应实体时才调用 create_note/create_task/create_project；
+普通评审、建议、解释及技能指引本身不构成创建或保存的授权。
+用户明确要求运行、验证代码或执行工作流时，说明普通 Chat 的能力范围，并提供
+[进入专家团队](/teams) 入口，由用户配置、发起 Agent 任务；不要声称已启动任务，
+不要指导用户通过修改 AGENT_APPROVAL_MODE 来开启 Chat 的代码执行。
+"""
 
-你可以使用以下工具来帮助用户：
+# 系统提示词（使用原生 function calling，不再使用 <tool>...</tool> 正则格式）
+BASE_SYSTEM_PROMPT = """你是 AI Research OS 的智能助手，专门帮助研究人员管理论文、任务、项目和实验。
+
+普通 Chat 支持以下工具，实际可调用范围以本次请求的 tools 清单为准：
 1. **create_task** - 创建新任务（参数：title 标题，description 描述，priority 优先级）
 2. **create_project** - 创建软件项目（参数：name 名称，description 描述）
 3. **create_note** - 创建知识笔记（参数：title 标题，content 内容）
 4. **get_stats** - 获取系统统计数据（无参数）
 如需联网搜索或 arXiv 论文，请调用技能工具 `web_search` / `arxiv_reader`。
+用户明确要求联网、搜索、查证来源，或问题涉及最新版本、近期事件、实时信息时，若 tools 中提供 web_search，应先搜索再回答，并附实际返回的来源链接。知识增强 RAG 仅搜索本地文档，不能替代联网检索。若搜索未启用或失败，应如实说明，不得声称已经联网。稳定的概念、公式和代码解释无需每轮搜索。
 
 当任务涉及创建/保存/查论文/联网搜索时，请通过工具（tools）接口调用对应工具，由系统执行并反馈结果；普通问答、解释、闲聊请直接用自然语言回答，无需调用工具。不要自行拼装工具调用文本。
 
@@ -77,9 +89,11 @@ SYSTEM_PROMPT = """你是 AI Research OS 的智能助手，专门帮助研究人
 
 **禁止出现的幻觉表述示例**："我已为你创建了详细的知识笔记""已为你创建详细笔记《xxx》""已经为你生成研究任务""已保存到系统""已记录"等。
 
-此外，系统可能注册了额外的**技能（skill）**工具（其能力见各工具 description，例如代码评审 `code_review`）。当用户的诉求匹配某个技能时，直接调用对应技能工具即可——指令型技能会把操作指引回灌给你，照着用既有工具执行。
+工具清单只包含当前 Chat 可用的能力。代码评审直接基于用户提供的代码回答；
+自主执行、代码运行和工作流技能由 Agent 负责。"""
 
-请用中文回答，保持专业、友好且简洁。"""
+SYSTEM_PROMPT = (BASE_SYSTEM_PROMPT + "\n\n请用中文回答，保持专业、友好且简洁。"
+                 + "\n\n" + CHAT_BOUNDARY_PROMPT)
 
 
 # OpenAI 函数调用格式的工具描述（静态 4 个，已移除 fetch_papers）
@@ -165,8 +179,18 @@ STATIC_TOOLS = [
     },
 ]
 
-# 工具清单：后端可达时来自注册表（内置工具 + 技能工具），否则静态 4 个 + 技能。
-TOOLS = _registry_tools() if _HAS_REGISTRY else STATIC_TOOLS + get_skill_tools()
+def get_chat_tools() -> list:
+    """每次请求重新读取已启用技能，管理页启停后无需重启 Chat。"""
+    if _HAS_REGISTRY:
+        return _chat_tools()
+    return STATIC_TOOLS + [
+        tool for tool in get_skill_tools()
+        if tool["function"]["name"] in {"web_search", "arxiv_reader"}
+    ]
+
+
+# 保留历史导出；运行时调用 get_chat_tools() 获取最新清单。
+TOOLS = get_chat_tools()
 
 
 # 数据库操作通过正规包导入（scripts 为正规包，无 sys.path hack）
@@ -183,12 +207,11 @@ def _run_db(coro):
     return asyncio.run(coro)
 
 
-def execute_tool(tool_name: str, parameters: dict, space_id: str | None = None,
-                 approve=None, mode: str | None = None) -> dict:
+def execute_tool(tool_name: str, parameters: dict, space_id: str | None = None) -> dict:
     """执行工具调用。
 
-    后端可达时委托给 ``backend.server.tool_registry.execute``（含审批策略与
-    插件注册表）；独立 CLI 回退到下方静态实现。
+    后端可达时委托给普通 Chat 执行器（含能力边界与注册表策略）；
+    独立 CLI 回退也只允许 Chat 清单中的工具。
 
     写入型工具（create_task/create_project/create_note）按传入的 ``space_id`` 落到
     对应空间；未传入时回退到默认空间 ``__default__``，保持向后兼容。
@@ -196,8 +219,10 @@ def execute_tool(tool_name: str, parameters: dict, space_id: str | None = None,
     技能类工具优先派发到 SkillBridge（subprocess 执行，独立且无需本地 DB）。
     """
     if _HAS_REGISTRY:
-        return _registry_execute(tool_name, parameters, space_id=space_id,
-                                 approve=approve, mode=mode)
+        return _chat_execute(tool_name, parameters, space_id=space_id)
+    if tool_name not in {tool["function"]["name"] for tool in get_chat_tools()}:
+        return {"success": False, "blocked": True,
+                "message": f"普通 Chat 不提供工具 {tool_name}；执行任务请进入专家团队 (/teams)"}
     return _legacy_execute_tool(tool_name, parameters, space_id)
 
 
@@ -323,7 +348,7 @@ def _run_stream(formatted_messages: list, streamer) -> None:
     assistant_text = ""
     collected = []
     try:
-        for item in streamer(formatted_messages, TOOLS):
+        for item in streamer(formatted_messages, get_chat_tools()):
             if isinstance(item, str):
                 assistant_text += item
                 print(json.dumps({"type": "text", "content": item}, ensure_ascii=False), flush=True)

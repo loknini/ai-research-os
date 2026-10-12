@@ -3,15 +3,22 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+
+class ChatSkillSelection(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
 
 
 class ChatRequest(BaseModel):
     """``POST /api/chat/completions`` 请求体。"""
 
+    conversationId: Optional[str] = None
     messages: List[dict] = []
     message: Optional[str] = None
     system_prompt: Optional[str] = None
+    skill: Optional[ChatSkillSelection] = None
+    attachment_ids: List[str] = Field(default_factory=list, max_length=20)
     # RAG 文档检索接地：开启后后端会先用用户最新提问检索已索引文档，
     # 把相关片段注入系统提示并要求模型用 [n] 标注引用，同时回传 citations 事件。
     rag_enabled: bool = False

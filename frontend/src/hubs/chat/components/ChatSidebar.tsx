@@ -1,5 +1,5 @@
 import type { Dispatch, PointerEventHandler, SetStateAction } from 'react'
-import { Edit3, Loader2, MessageSquare, MoreHorizontal, Plus, Trash2 } from 'lucide-react'
+import { Edit3, Loader2, MessageSquare, MoreHorizontal, Plus, Sparkles, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ScrollArea } from '@/components/ui/scroll-area'
@@ -33,6 +33,7 @@ interface ChatSidebarProps {
   onEditTitleChange: Dispatch<SetStateAction<string>>
   onSaveTitle: (id: string) => void
   onStartEditTitle: (conversation: Conversation) => void
+  onSummarizeTitle: (id: string) => void
   onDeleteConversation: (id: string) => void
   onCancelEdit: () => void
 }
@@ -58,6 +59,7 @@ export function ChatSidebar({
   onEditTitleChange,
   onSaveTitle,
   onStartEditTitle,
+  onSummarizeTitle,
   onDeleteConversation,
   onCancelEdit,
 }: ChatSidebarProps) {
@@ -191,6 +193,13 @@ export function ChatSidebar({
                         >
                           <Edit3 className="w-3.5 h-3.5 text-black dark:text-white" />
                           <span className="text-black dark:text-white">重命名</span>
+                        </button>
+                        <button role="menuitem" onClick={() => {
+                          onActiveMenuChange(null)
+                          onSummarizeTitle(conv.id)
+                        }} className="w-full px-3 py-1.5 text-sm flex items-center gap-2 hover:bg-accent text-left">
+                          <Sparkles className="w-3.5 h-3.5" />
+                          <span>提炼标题</span>
                         </button>
                         <button
                           role="menuitem"

@@ -42,7 +42,7 @@ export function RagCitations({ sources, openRank, onOpenRank }: { sources: RagSo
               )}
               {open && <div className="mt-2 space-y-2">
                 <RagProvenance provenance={s.provenance} />
-                <RagOriginalButton docId={s.docId} fileType={s.fileType} pageStart={s.pageStart} provenance={s.provenance} />
+                <RagOriginalButton docId={s.docId} attachmentId={s.attachmentId} conversationId={s.conversationId} fileType={s.fileType} pageStart={s.pageStart} provenance={s.provenance} />
                 <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground whitespace-pre-wrap border-l-2 border-border pl-2 max-h-44 overflow-auto">{s.snippet}</p>
               </div>}
             </div>

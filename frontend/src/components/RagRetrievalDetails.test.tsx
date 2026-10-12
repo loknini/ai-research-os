@@ -18,6 +18,17 @@ const retrieval: RagRetrieval = {
 }
 
 describe('RAG retrieval latency and score meaning', () => {
+  it('shows original followup, contextual query and embedding cold start separately', () => {
+    const html = renderToStaticMarkup(<RagRetrievalDetails retrieval={{ ...retrieval,
+      question: '每一步公式是什么？', searchQuery: 'PCA 主成分分析计算公式', queryStrategy: 'rewritten', queryRewriteMs: 12,
+      queryEmbeddingDetails: { coldStart: true, modelLoadMs: 17000, inferenceMs: 18, device: 'cpu', workerPid: 12 },
+    }} />)
+    expect(html).toContain('每一步公式是什么？')
+    expect(html).toContain('实际检索查询：PCA 主成分分析计算公式')
+    expect(html).toContain('模型冷启动')
+    expect(html).toContain('17000.0 ms')
+    expect(html).toContain('分词与推理 18.0 ms')
+  })
   it('shows stage latency outside a collapsed details panel', () => {
     const html = renderToStaticMarkup(<RagRetrievalMetrics retrieval={retrieval} />)
     expect(html).toContain('检索耗时：50 ms')

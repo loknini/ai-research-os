@@ -3,13 +3,14 @@ import { Bot, Check, ChevronLeft, ChevronRight, Copy, Edit3, Loader2, RefreshCw,
 import { Button } from '@/components/ui/button'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { cn, stripToolCallTrace } from '@/utils'
-import type { RagRetrieval } from '@/types/rag'
-import { RagRetrievalDetails } from '@/components/RagRetrievalDetails'
 import type { Conversation, Message, RagSource, ReasoningStep } from '../types'
 import type { GenPhase } from '../services/chatGenerationManager'
 import { AssistantMessageBody } from './AssistantMessageBody'
 import { ReasoningPanel } from './ReasoningPanel'
-import MessageContent from './MessageContent'
+import { StreamingMessageContent } from './StreamingMessageContent'
+import { SkillTag } from './SkillTag'
+import { MessageAttachments } from './ChatAttachments'
+import { messageSkill } from '../utils/skillSelection'
 import { extractTextFromContent } from '../messageUtils'
 
 interface ChatMessageListProps {
@@ -32,7 +33,6 @@ interface ChatMessageListProps {
   onToggleStreamPanel: () => void
   streamingContent: string
   streamingRagSources: RagSource[]
-  streamingRagRetrieval?: RagRetrieval
   generationPhase: GenPhase | null
   generationElapsed: number
 }
@@ -57,14 +57,13 @@ export function ChatMessageList({
   onToggleStreamPanel,
   streamingContent,
   streamingRagSources,
-  streamingRagRetrieval,
   generationPhase,
   generationElapsed,
 }: ChatMessageListProps) {
   return (
     <>
         {/* 消息列表 */}
-        <ScrollArea ref={scrollRef} className="flex-1">
+        <ScrollArea ref={scrollRef} className="chat-message-scroll flex-1 min-h-0 min-w-0 w-full">
           {!conversation ? (
             // 空状态
             <div className="h-full flex flex-col items-center justify-center p-8">
@@ -97,14 +96,14 @@ export function ChatMessageList({
               </div>
             </div>
           ) : (
-            <div className="max-w-3xl mx-auto py-6 space-y-6">
+            <div className="chat-fluid-container py-5 space-y-5 text-sm leading-[1.6] [overflow-wrap:anywhere]">
               {conversation.messages
                 .filter((m) => m.role !== 'system')
                 .map((message) => (
                   <div
                     key={message.id}
                     className={cn(
-                      'flex gap-4 px-4',
+                      'flex gap-2 sm:gap-4 min-w-0',
                       message.role === 'user' ? 'flex-row-reverse' : ''
                     )}
                   >
@@ -123,7 +122,7 @@ export function ChatMessageList({
                     </div>
 
                     {/* 消息内容 */}
-                    <div className="flex-1 space-y-2">
+                    <div className="flex-1 min-w-0 space-y-2">
                       <div
                         className={cn(
                           'rounded-2xl px-4 py-3',
@@ -132,6 +131,8 @@ export function ChatMessageList({
                             : 'bg-muted max-w-full'
                         )}
                       >
+                        {messageSkill(message) && <div className="mb-2"><SkillTag skill={messageSkill(message)!} /></div>}
+                        {message.role === 'user' && <MessageAttachments attachments={message.metadata?.attachments} conversationId={conversation?.id} />}
                         {message.role === 'user' ? (
                           editingMessageId === message.id ? (
                             <div className="space-y-2">
@@ -175,7 +176,7 @@ export function ChatMessageList({
                                     key={i}
                                     src={part.image_url?.url}
                                     alt="用户上传图片"
-                                    className="max-w-xs rounded-lg border border-border"
+                                    className="max-w-full sm:max-w-xs rounded-lg border border-border"
                                   />
                                 ) : part.text ? (
                                   <p key={i} className="whitespace-pre-wrap">{part.text}</p>
@@ -199,7 +200,7 @@ export function ChatMessageList({
 
                       {/* 分支导航 + 操作按钮 */}
                       <div className={cn(
-                        'flex items-center gap-1',
+                        'flex flex-wrap items-center gap-1',
                         message.role === 'user' ? 'justify-end' : 'justify-start'
                       )}>
                         {/* 分支导航：< N/M > —— 有兄弟版本时始终可见 */}
@@ -286,11 +287,11 @@ export function ChatMessageList({
 
               {/* 流式输出内容 */}
               {isGenerating && (
-                <div className="flex gap-4 px-4">
+                <div className="flex gap-2 sm:gap-4 min-w-0">
                   <div className="w-8 h-8 rounded-lg bg-muted flex items-center justify-center flex-shrink-0">
                     <Bot className="w-4 h-4" />
                   </div>
-                  <div className="flex-1 space-y-2">
+                  <div className="flex-1 min-w-0 space-y-2">
                     {/* 思考过程：生成中默认展开，用户可手动折叠 */}
                     {reasoningSteps.length > 0 && (
                       <ReasoningPanel
@@ -299,11 +300,10 @@ export function ChatMessageList({
                         onToggle={onToggleStreamPanel}
                       />
                     )}
-                    {streamingRagRetrieval && <RagRetrievalDetails retrieval={streamingRagRetrieval} />}
                     {streamingContent ? (
                       <div className="bg-muted rounded-2xl px-4 py-3 max-w-full">
                         <div className="prose prose-sm dark:prose-invert max-w-none">
-                          <MessageContent
+                          <StreamingMessageContent
                             content={stripToolCallTrace(streamingContent)}
                             citationSources={streamingRagSources}
                           />
@@ -311,7 +311,7 @@ export function ChatMessageList({
                       </div>
                     ) : (
                       !reasoningSteps.length && (
-                        <div className="flex items-center gap-3 h-10 px-4 rounded-2xl bg-muted/80 max-w-[80%]">
+                        <div className="flex flex-wrap items-center gap-2 min-h-10 px-3 py-2 rounded-2xl bg-muted/80">
                           <Loader2 className="w-4 h-4 animate-spin text-primary" />
                           <span className="text-sm text-muted-foreground">
                             {generationPhase === 'retrieving'

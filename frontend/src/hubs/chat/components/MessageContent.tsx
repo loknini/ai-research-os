@@ -1,58 +1,62 @@
+import { memo } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import remarkCjkFriendly from 'remark-cjk-friendly/parseOnly'
+import remarkMath from 'remark-math'
+import rehypeKatex from 'rehype-katex'
+import 'katex/dist/katex.min.css'
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter'
 import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism'
 import { cn } from '@/utils'
 import type { RagSource } from '../types'
+import { normalizeMathDelimiters, remarkCitations } from '../utils/messageMarkdown'
 
 interface MessageContentProps {
   content: string
+  deferCodeHighlight?: boolean
   citationSources?: RagSource[]
   onCitationClick?: (rank: number) => void
-}
-
-// 把正文中形如 [1] [2] 的引用标记转为可点击的引用角标链接。
-// 仅当该 rank 真实存在于 citationSources 中时才渲染为按钮，否则保持原样。
-function useCitationContent(content: string, sources?: RagSource[]) {
-  if (!sources?.length) return content
-  const validRanks = new Set(sources.map((s) => s.rank))
-  return content.replace(/\[(\d+)\]/g, (match, rankStr) => {
-    const rank = parseInt(rankStr, 10)
-    return validRanks.has(rank) ? `[${rank}](#cite-${rank})` : match
-  })
 }
 
 // 渲染消息内容（支持 Markdown + RAG 引用角标）
 const MessageContent = ({
   content,
+  deferCodeHighlight = false,
   citationSources,
   onCitationClick,
 }: MessageContentProps) => {
-  const processed = useCitationContent(content, citationSources)
+  const processed = normalizeMathDelimiters(content)
 
   return (
+    <div className="chat-markdown text-sm leading-[1.6] min-w-0 [overflow-wrap:anywhere]">
     <ReactMarkdown
-      remarkPlugins={[remarkGfm, remarkCjkFriendly]}
+      remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkMath,
+        [remarkCitations, { ranks: citationSources?.map((source) => source.rank) || [] }]]}
+      rehypePlugins={[[rehypeKatex, { trust: false, strict: 'ignore' }]]}
       components={{
+        pre({ children }) {
+          return <pre className="max-w-full overflow-x-auto [overflow-wrap:normal]">{children}</pre>
+        },
         code({ node, inline, className, children, ...props }: any) {
           const match = /language-(\w+)/.exec(className || '')
-          return !inline && match ? (
+          return !inline && match && !deferCodeHighlight ? (
             <SyntaxHighlighter
               style={oneDark}
               language={match[1]}
               PreTag="div"
+              customStyle={{ fontSize: '13px', lineHeight: 1.6, maxWidth: '100%', overflowX: 'auto' }}
+              codeTagProps={{ style: { fontSize: 'inherit', lineHeight: 'inherit' } }}
               {...props}
             >
               {String(children).replace(/\n$/, '')}
             </SyntaxHighlighter>
           ) : (
-            <code className={cn('bg-muted px-1.5 py-0.5 rounded text-sm', className)} {...props}>
+            <code className={cn(match ? 'block text-[13px]' : 'bg-muted px-1.5 py-0.5 rounded text-[13px]', className)} {...props}>
               {children}
             </code>
           )
         },
-        // 舒适阅读：行高 1.7 对齐 ChatGPT/Claude 聊天正文，段落间距 12px 更清晰
+        // 正文 14px，保留段落间距与适中的行高。
         p({ children }) {
           return <p className="mb-3 last:mb-0 leading-[1.7]">{children}</p>
         },
@@ -63,9 +67,9 @@ const MessageContent = ({
             </ul>
           )
         },
-        ol({ children }) {
+        ol({ children, start }) {
           return (
-            <ol className="list-decimal list-outside pl-5 mb-3 leading-[1.7] [&>li>p]:mb-1">
+            <ol start={start} className="list-decimal list-outside pl-5 mb-3 leading-[1.7] [&>li>p]:mb-1">
               {children}
             </ol>
           )
@@ -74,13 +78,13 @@ const MessageContent = ({
           return <li className="mb-1.5">{children}</li>
         },
         h1({ children }) {
-          return <h1 className="text-xl font-bold mb-3 mt-1 leading-snug">{children}</h1>
+          return <h1 className="text-lg font-bold mb-3 mt-1 leading-snug">{children}</h1>
         },
         h2({ children }) {
-          return <h2 className="text-lg font-bold mb-3 mt-1 leading-snug">{children}</h2>
+          return <h2 className="text-base font-bold mb-3 mt-1 leading-snug">{children}</h2>
         },
         h3({ children }) {
-          return <h3 className="text-base font-bold mb-2 mt-1 leading-snug">{children}</h3>
+          return <h3 className="text-sm font-bold mb-2 mt-1 leading-snug">{children}</h3>
         },
         blockquote({ children }) {
           return (
@@ -164,7 +168,8 @@ const MessageContent = ({
     >
       {processed}
     </ReactMarkdown>
+    </div>
   )
 }
 
-export default MessageContent
+export default memo(MessageContent)

@@ -1,8 +1,8 @@
 # 数据模型与空间隔离
 
 > 实现目录：`scripts/db/`；兼容门面：`scripts/database.py`；引导壳：`backend/server/db.py`。
-> 版本与数量以 `docs/_meta.json` 为准（当前 37 张业务/运行表，另有内部迁移账本 `schema_migrations`；31 张列入 `SPACE_TABLES` 兼容迁移）。
-> 核对日期：2026-09-28
+> 版本与数量以 `docs/_meta.json` 为准；31 张列入 `SPACE_TABLES` 兼容迁移，其余空间表由各版本 DDL 原生定义。
+> 核对日期：2026-10-10
 
 ---
 
@@ -14,10 +14,12 @@
 | 覆盖方式 | `DB_PATH`（优先） > `DATA_DIR`/ai_research_os.db > 默认 |
 | 驱动 | `aiosqlite`（异步）；`scripts/obsidian_service.py` 是唯一例外，仍用同步 `sqlite3` |
 | 表数量 | 见 `_meta.json`（全部含 `space_id`） |
-| Schema 版本 | `schema_migrations` 为事实源，`PRAGMA user_version` 同步镜像；当前版本 `v6` |
+| Schema 版本 | `schema_migrations` 为事实源，`PRAGMA user_version` 同步镜像；当前版本 `v8` |
 | 空间迁移 | `SPACE_TABLES` 统一补列/建索引；`cron_run_history` DDL 原生含 `space_id` |
 | 时间戳 | 毫秒级 Unix 时间戳 `int(time.time() * 1000)`；例外：`obsidian_vaults` 的 DDL 默认值是秒级 |
 | 文件产物 | `data/papers/<space_id>/pdfs/`、`data/memory/<space_id>.md`、`data/.swanlab/config.json`（全局） |
+
+v8 新增 `chat_attachments`：`id/space_id/conversation_id/file_name/file_size/page_count/char_count/created_at`，外键随会话删除。PDF 与抽取缓存位于 `data/chat-attachments/<空间与会话的哈希>/<附件 UUID>.pdf/.json`；缓存保存片段正文、页码和 provenance，不写入全局 `rag_documents/rag_chunks`。用户消息 `metadata.attachments` 保存附件描述与 ID，追问只沿当前分支继承；附件引用使用 `attachmentId/conversationId` 打开原文。
 
 ### 连接管理
 
@@ -73,7 +75,8 @@ agent_replay_messages agent_teams agent_role_templates agent_run_nodes
 rag_sources rag_documents rag_chunks development_run_steps development_artifacts
 ```
 
-**DDL 原生隔离表**：`cron_run_history`。全部业务表均含 `space_id`。
+**DDL 原生隔离表**：如 `cron_run_history`、`chat_expert_templates`（v7）。自定义专家模板存完整 config JSON，
+按空间过滤；会话的 `metadata.expert` 保留完整配置快照及模板来源，模板修改/删除不关联回写会话。
 
 **不隔离（全局）**：LLM 配置、SwanLab 配置、CORS/服务参数、备份导出（整库）、Skills 目录。
 

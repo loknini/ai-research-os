@@ -377,6 +377,9 @@ class LocalEmbedder:
     def loaded(self) -> bool:
         return self._model is not None
 
+    def matches_model(self, model_path: str, revision: str = "") -> bool:
+        return self.loaded and self._model_path == model_path and self._revision == revision
+
     @property
     def last_error(self) -> str:
         """最近一次 load/embed 失败原文（空 = 无失败；供设置页提示安装缺失依赖）."""

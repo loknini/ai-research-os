@@ -8,8 +8,10 @@ import 'react-pdf/dist/Page/AnnotationLayer.css'
 
 pdfjs.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs'
 
-export default function RagPdfPreview({ docId, initialPage, provenance, building, onClose }: {
-  docId: string
+export default function RagPdfPreview({ docId, attachmentId, conversationId, initialPage, provenance, building, onClose }: {
+  docId?: string
+  attachmentId?: string
+  conversationId?: string
   initialPage: number
   provenance?: RagProvenance | null
   building: boolean
@@ -28,7 +30,10 @@ export default function RagPdfPreview({ docId, initialPage, provenance, building
   useEffect(() => {
     const controller = new AbortController()
     let blobUrl = ''
-    apiRequest('/api/rag/documents/' + encodeURIComponent(docId) + '/file?building=' + building, { signal: controller.signal })
+    const endpoint = attachmentId && conversationId
+      ? `/api/chat/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(attachmentId)}/file`
+      : '/api/rag/documents/' + encodeURIComponent(docId || '') + '/file?building=' + building
+    apiRequest(endpoint, { signal: controller.signal })
       .then((response) => response.blob())
       .then((blob) => {
         if (controller.signal.aborted) return
@@ -37,7 +42,7 @@ export default function RagPdfPreview({ docId, initialPage, provenance, building
       })
       .catch((e: Error) => { if (!controller.signal.aborted) setError(e.message) })
     return () => { controller.abort(); if (blobUrl) URL.revokeObjectURL(blobUrl) }
-  }, [docId, building])
+  }, [docId, attachmentId, conversationId, building])
   useEffect(() => {
     const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose() }
     document.addEventListener('keydown', escape)

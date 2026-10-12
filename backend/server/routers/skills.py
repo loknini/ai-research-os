@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from ..deps import get_space_id
 from ..core.admin_access import require_admin
 from ..skills_bridge import reload_skills, scan_skills, set_skill_enabled
-from scripts.chat_agent_stream import execute_tool, is_skill_tool
+from ..tool_registry import execute as execute_tool, is_skill_tool
 
 router = APIRouter(
     prefix="/api/skills",
@@ -65,8 +65,8 @@ async def run_skill(
 ) -> Any:
     """直接调用某技能（仅限已启用项），返回其执行结果。
 
-    复用 ``chat_agent_stream.execute_tool``，因此工具型技能走 subprocess、
-    指令型技能回灌正文，与对话中的行为一致；写入型工具落到当前空间。
+    管理入口直接使用注册表，不受普通 Chat 工具清单限制；
+    工具型技能走 subprocess、指令型技能回灌正文，按当前空间执行。
     """
     if not is_skill_tool(name):
         return JSONResponse(

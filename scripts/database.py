@@ -80,6 +80,7 @@ from scripts.db.repos.notes import *
 from scripts.db.repos.experiments import *
 from scripts.db.repos.versions import *
 from scripts.db.repos.chat import *
+from scripts.db.repos.chat_attachments import *
 from scripts.db.repos.search import *
 from scripts.db.repos.agents import *
 from scripts.db.repos.cron import *

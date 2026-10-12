@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import time
+import asyncio
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -16,6 +17,9 @@ from pydantic import BaseModel
 from .. import db
 from ..deps import get_space_id
 from ..core.errors import APIError
+from ..services.conversation_titles import summarize_title
+from ..services.chat_experts import BUILTIN_TEMPLATES, ExpertConfig, expert_snapshot
+from ..services.chat_attachments import remove_attachment_files
 
 router = APIRouter(prefix="/api/conversations", tags=["conversations"])
 
@@ -50,6 +54,70 @@ class DeleteAfterRequest(BaseModel):
     messageId: str
 
 
+class ConversationTitleRequest(BaseModel):
+    force: bool = False  # 手动提炼现有会话；自动命名仅处理「新对话」。
+
+
+class ExpertSelection(BaseModel):
+    templateId: Optional[str] = None
+    config: Optional[ExpertConfig] = None
+
+
+async def _expert_templates(space_id: str):
+    return [{**item, "builtin": True, "updatedAt": 0} for item in BUILTIN_TEMPLATES] + await db.database.list_chat_expert_templates(space_id)
+
+
+@router.get("/expert-templates")
+async def list_expert_templates(space_id: str = Depends(get_space_id)):
+    return {"success": True, "templates": await _expert_templates(space_id)}
+
+
+@router.post("/expert-templates")
+async def create_expert_template(req: ExpertConfig, space_id: str = Depends(get_space_id)):
+    template_id = str(uuid.uuid4())
+    await db.database.save_chat_expert_template(template_id, req.model_dump(), create=True, space_id=space_id)
+    return {"success": True, "template": next(item for item in await _expert_templates(space_id) if item["id"] == template_id)}
+
+
+@router.put("/expert-templates/{template_id}")
+async def update_expert_template(template_id: str, req: ExpertConfig, space_id: str = Depends(get_space_id)):
+    if not await db.database.save_chat_expert_template(template_id, req.model_dump(), create=False, space_id=space_id):
+        return JSONResponse(status_code=404, content={"success": False, "message": "模板不存在或为只读内置模板"})
+    return {"success": True, "template": next(item for item in await _expert_templates(space_id) if item["id"] == template_id)}
+
+
+@router.delete("/expert-templates/{template_id}")
+async def delete_expert_template(template_id: str, space_id: str = Depends(get_space_id)):
+    if not await db.database.delete_chat_expert_template(template_id, space_id=space_id):
+        return JSONResponse(status_code=404, content={"success": False, "message": "模板不存在或为只读内置模板"})
+    return {"success": True}
+
+
+@router.put("/{conversation_id}/expert")
+async def configure_conversation_expert(conversation_id: str, req: ExpertSelection, space_id: str = Depends(get_space_id)):
+    template = None
+    if req.templateId:
+        template = next((item for item in await _expert_templates(space_id) if item["id"] == req.templateId), None)
+        if template is None:
+            return JSONResponse(status_code=404, content={"success": False, "message": "专家模板不存在"})
+    config = req.config or ExpertConfig.model_validate(template["config"] if template else {})
+    snapshot = expert_snapshot(config, template)
+    if not await db.database.set_conversation_expert(conversation_id, snapshot, space_id=space_id):
+        return JSONResponse(status_code=404, content={"success": False, "message": "会话不存在"})
+    return {"success": True, "expert": snapshot}
+
+
+@router.post("/{conversation_id}/summarize-title")
+async def summarize_conversation_title(
+    conversation_id: str, req: ConversationTitleRequest,
+    space_id: str = Depends(get_space_id),
+):
+    result = await summarize_title(conversation_id, space_id, force=req.force)
+    if result.get("error") == "NOT_FOUND":
+        return JSONResponse(status_code=404, content=result)
+    return result
+
+
 @router.get("")
 async def list_conversations(space_id: str = Depends(get_space_id)):
     try:
@@ -70,6 +138,7 @@ async def create_conversation(req: ConversationCreate, space_id: str = Depends(g
             "createdAt": now,
             "updatedAt": now,
             "messages": req.messages,
+            "metadata": {"expert": expert_snapshot(ExpertConfig(), BUILTIN_TEMPLATES[0])},
         }
         if not await db.database.insert_conversation(conversation, space_id=space_id):
             raise APIError("插入对话失败", code="INSERT_FAILED")
@@ -98,6 +167,9 @@ async def get_conversation(conversation_id: str, space_id: str = Depends(get_spa
 async def update_conversation(conversation_id: str, req: ConversationUpdate, space_id: str = Depends(get_space_id)):
     try:
         updates = {k: v for k, v in req.model_dump(exclude_none=True).items()}
+        if "metadata" in updates:
+            # 专家快照仅由专用接口修改，避免旧客户端写回上下文时覆盖新配置。
+            updates["metadata"].pop("expert", None)
         if not await db.database.update_conversation(conversation_id, updates, space_id=space_id):
             raise APIError("更新对话失败", code="UPDATE_FAILED")
         return {"success": True, "conversation": await db.database.get_conversation_by_id(conversation_id, space_id=space_id)}
@@ -110,7 +182,10 @@ async def update_conversation(conversation_id: str, req: ConversationUpdate, spa
 @router.delete("/{conversation_id}")
 async def delete_conversation(conversation_id: str, space_id: str = Depends(get_space_id)):
     try:
-        ok = await db.database.delete_conversation(conversation_id, space_id=space_id)
+        ok, attachment_ids = await db.database.delete_conversation_with_attachments(conversation_id, space_id=space_id)
+        if ok:
+            for attachment_id in attachment_ids:
+                await asyncio.to_thread(remove_attachment_files, space_id, conversation_id, attachment_id)
         return {"success": ok, "deleted": ok}
     except Exception as exc:
         raise APIError(str(exc), code="DELETE_CONVERSATION_FAILED")

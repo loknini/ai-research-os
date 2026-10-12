@@ -88,7 +88,7 @@ function App() {
       <SpaceGate>
         <div className="flex h-screen">
           <Sidebar />
-          <main className="flex-1 overflow-hidden">
+          <main className="flex-1 min-w-0 overflow-hidden">
             <Suspense fallback={<RouteFallback />}>
               <Routes>
                 <Route path="/" element={<ErrorBoundary><Dashboard /></ErrorBoundary>} />

@@ -22,6 +22,7 @@ from ..core import (
     _clean_text_for_db,
     _fetchall,
     _fetchone,
+    _is_locked_error,
     get_db,
     with_busy_retry,
 )

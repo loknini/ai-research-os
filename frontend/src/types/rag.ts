@@ -87,6 +87,16 @@ export interface RagHit {
 
 export interface RagRetrieval {
   question: string
+  searchQuery?: string
+  queryStrategy?: 'original' | 'context_fallback' | 'rewritten'
+  queryRewriteMs?: number
+  queryEmbeddingDetails?: {
+    coldStart: boolean
+    modelLoadMs?: number
+    inferenceMs?: number
+    device?: string
+    workerPid?: number
+  }
   sourceIds?: string[] | null
   topK: number
   hits: RagHit[]

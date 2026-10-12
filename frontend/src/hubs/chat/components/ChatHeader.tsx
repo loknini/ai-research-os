@@ -2,8 +2,9 @@ import type { Dispatch, SetStateAction } from 'react'
 import { BookOpen, ChevronDown, ChevronLeft, PanelLeft, Plus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ContextRing } from './ContextRing'
+import { ExpertSettings } from './ExpertSettings'
 import { cn } from '@/utils'
-import type { ChatContextInfo } from '../types'
+import type { ChatContextInfo, ExpertSnapshot } from '../types'
 
 interface BranchTip {
   index: number
@@ -23,6 +24,10 @@ interface ChatHeaderProps {
   sidebarCollapsed: boolean
   onToggleSidebar: () => void
   conversationTitle?: string
+  conversationId?: string
+  expertSnapshot?: ExpertSnapshot
+  isGenerating: boolean
+  onExpertSaved: (id: string, snapshot: ExpertSnapshot) => void
   hasConversation: boolean
   onNewConversation: () => void
   branchTip: BranchTip | null
@@ -44,6 +49,10 @@ export function ChatHeader({
   sidebarCollapsed,
   onToggleSidebar,
   conversationTitle,
+  conversationId,
+  expertSnapshot,
+  isGenerating,
+  onExpertSaved,
   hasConversation,
   onNewConversation,
   branchTip,
@@ -61,8 +70,8 @@ export function ChatHeader({
   return (
     <>
         {/* 顶部栏 */}
-        <div className="h-14 border-b flex items-center justify-between px-4">
-          <div className="flex items-center gap-2">
+        <div className="min-h-14 border-b flex flex-wrap items-center justify-between gap-2 px-4 py-2">
+          <div className="flex items-center gap-2 min-w-0">
             <Button
               variant="ghost"
               size="icon"
@@ -83,7 +92,7 @@ export function ChatHeader({
                 className={cn('w-4 h-4 transition-transform', sidebarCollapsed && 'rotate-180')}
               />
             </Button>
-            <h2 className="font-semibold">
+            <h2 className="font-semibold text-sm truncate max-w-[35vw]">
               {conversationTitle || 'AI 助手'}
             </h2>
             {/* 会话内新建对话：免去点开列表再新建（旧生成在后台继续跑，由全局观察器提醒） */}
@@ -106,7 +115,8 @@ export function ChatHeader({
             )}
           </div>
           {hasConversation && (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              {conversationId && <ExpertSettings key={conversationId} conversationId={conversationId} snapshot={expertSnapshot} disabled={isGenerating} onSaved={onExpertSaved} />}
               {contextInfo && (
                 <ContextRing
                   value={contextInfo.estimated_tokens}

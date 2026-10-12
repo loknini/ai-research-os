@@ -11,6 +11,27 @@ describe('streamChatCompletion', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
+  it('carries only user attachments from the supplied branch, deduplicated, across follow-ups', async () => {
+    vi.mocked(openEventStream).mockImplementation(async () => new Response('data: [DONE]\n\n'))
+    const user = { id: 'u1', role: 'user' as const, content: 'Read PDF', timestamp: 1,
+      metadata: { attachments: [{ id: 'pdf-one' }, { id: 'pdf-one' }] } }
+    await streamChatCompletion([user,
+      { id: 'a1', role: 'assistant', content: 'answer', timestamp: 2, metadata: { attachments: [{ id: 'ignored' }] } },
+      { id: 'u2', role: 'user', content: 'Explain further', timestamp: 3 }], vi.fn(),
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'local-conversation')
+    const payload = JSON.parse(vi.mocked(openEventStream).mock.calls[0][1]!.body as string)
+    expect(payload.attachment_ids).toEqual(['pdf-one'])
+    expect(payload.conversationId).toBe('local-conversation')
+    expect(payload.messages.every((message: object) => !('metadata' in message))).toBe(true)
+    await streamChatCompletion([{ id: 'other-branch', role: 'user', content: 'different topic', timestamp: 4 }], vi.fn())
+    expect(JSON.parse(vi.mocked(openEventStream).mock.calls[1][1]!.body as string).attachment_ids).toEqual([])
+  })
+  it('shows attachment failures returned in the shared SSE message field', async () => {
+    vi.mocked(openEventStream).mockResolvedValue(new Response('data: {"type":"error","message":"PDF cache missing"}\n\n'))
+    const onError = vi.fn()
+    await streamChatCompletion([], vi.fn(), undefined, undefined, onError)
+    expect(onError).toHaveBeenCalledWith('PDF cache missing')
+  })
 
   it('保留检索命中，即使回答没有引用，并单独分发详情事件', async () => {
     const retrieval = {
@@ -27,7 +48,10 @@ describe('streamChatCompletion', () => {
     const onSources = vi.fn()
     const onChunk = vi.fn()
     await streamChatCompletion([], onChunk, undefined, undefined, undefined, undefined,
-      undefined, { enabled: true }, onSources, undefined, undefined, onRetrieval)
+      undefined, { enabled: true }, onSources, undefined, undefined, onRetrieval, 'expert-conversation')
+    expect(JSON.parse(vi.mocked(openEventStream).mock.calls[0][1]!.body as string)).toMatchObject({
+      conversationId: 'expert-conversation', rag_enabled: true,
+    })
     expect(onRetrieval).toHaveBeenCalledWith(retrieval)
     expect(onSources).toHaveBeenCalledWith([], 'keyword')
     expect(onChunk).toHaveBeenCalledTimes(1)
@@ -67,5 +91,16 @@ describe('streamChatCompletion', () => {
       { estimated_tokens: 350, limit: 16000, compressed: false },
     ])
     expect(errors).toEqual([])
+  })
+  it('sends only the current user skill selection and leaves visible text unchanged', async () => {
+    vi.mocked(openEventStream).mockImplementation(async () => new Response('data: [DONE]\n\n'))
+    const selected = { id: 'u1', role: 'user' as const, content: 'PCA 论文', timestamp: 1,
+      metadata: { skill: { name: 'arxiv_reader', title: 'arXiv 论文检索' } } }
+    await streamChatCompletion([selected], vi.fn())
+    const first = JSON.parse(vi.mocked(openEventStream).mock.calls[0][1]!.body as string)
+    expect(first.skill).toEqual({ name: 'arxiv_reader' })
+    expect(first.messages[0].content).toBe('PCA 论文')
+    await streamChatCompletion([selected, { id: 'u2', role: 'user', content: '解释一下', timestamp: 2 }], vi.fn())
+    expect(JSON.parse(vi.mocked(openEventStream).mock.calls[1][1]!.body as string).skill).toBeUndefined()
   })
 })

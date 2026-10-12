@@ -26,8 +26,8 @@
 ``execute(..., approve=callable)`` —— ``approve(name, params) -> bool`` 由调用方
 决定如何等待用户决策：
 * Agent runner 走「DB 落 pending 审批行 + 轮询 + 用户点击」；
-* Chat 不传 approve，需要审批的工具在 manual/strict 下自动拒绝（fail-closed），
-  auto 模式下行为与以前完全一致。
+* 普通 Chat 由 ``services/chat_tools.py`` 限定能力，使用 auto 模式，不提供审批通道；
+  强制审批覆盖仍会拒绝执行。代码执行和工作流工具只提供给 Agent。
 
 单工具覆盖：``AGENT_REQUIRE_APPROVAL_TOOLS``（逗号分隔）强制这些工具即使处于
 auto 模式也要等待审批（如 ``create_note,create_task``）。

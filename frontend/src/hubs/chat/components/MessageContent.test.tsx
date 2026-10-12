@@ -1,6 +1,40 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import MessageContent from './MessageContent'
+import { normalizeMathDelimiters } from '../utils/messageMarkdown'
+
+describe('MessageContent formulas', () => {
+  it('renders PCA inline and display formulas with local KaTeX and MathML', () => {
+    const html = renderToStaticMarkup(<MessageContent content={String.raw`数据 $X \in \mathbb{R}^{n\times d}$。
+
+$$\Sigma = \frac{1}{n-1}\tilde{X}^T\tilde{X}$$
+
+\(\lambda_i\) 和 \[\Sigma v_i = \lambda_i v_i\]`} />)
+    expect(html.match(/class="katex"/g)).toHaveLength(4)
+    expect(html.match(/class="katex-display"/g)).toHaveLength(2)
+    expect(html).toContain('<math')
+    expect(html).not.toContain('katex-error')
+    expect(renderToStaticMarkup(<MessageContent content={'2. **计算协方差**\n\n$$x=y$$\n\n3. **特征分解**'} />)).toContain('start="3"')
+  })
+
+  it('preserves formulas in code and incomplete streaming fences', () => {
+    const code = ['`$x[1]$`', '', '~~~text', String.raw`\[x[1]\]`, '$$x$$', '~~~', '', '```latex', '$$partial$$'].join('\n')
+    expect(normalizeMathDelimiters(code)).toBe(code)
+    const html = renderToStaticMarkup(<MessageContent content={code} />)
+    expect(html).not.toContain('class="katex"')
+    expect(html).toContain('$x[1]$')
+    // 不完整 LaTeX 不应让整个聊天气泡崩溃。
+    expect(renderToStaticMarkup(<MessageContent content={String.raw`$\frac{1}{$`} />)).toContain('katex-error')
+  })
+
+  it('keeps array subscripts and code intact while rendering real citations', () => {
+    const html = renderToStaticMarkup(<MessageContent content={'$x[1]$，`array[1]`。来源 [1]。'}
+      citationSources={[{ rank: 1, fileName: 'test.pdf', filePath: '/test.pdf', fileType: 'pdf', pageStart: 1, pageEnd: 1, snippet: 'test', score: 1 }]} />)
+    expect(html.match(/<sup/g)).toHaveLength(1)
+    expect(html).toContain('array[1]')
+    expect(html).toContain('x[1]</annotation>')
+  })
+})
 
 describe('MessageContent nested lists', () => {
   it('keeps parent markers outside block paragraphs instead of showing empty dots', () => {

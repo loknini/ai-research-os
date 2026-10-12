@@ -1,4 +1,4 @@
-import { BookOpen, Edit3, Trash2 } from 'lucide-react'
+import { BookOpen, Edit3, Sparkles, Trash2 } from 'lucide-react'
 import { ChatSidebar } from './components/ChatSidebar'
 import { ChatHeader } from './components/ChatHeader'
 import { ChatMessageList } from './components/ChatMessageList'
@@ -7,23 +7,24 @@ import { useChatController } from './hooks/useChatController'
 
 export default function ChatHub() {
   const {
-    ConfirmDialogComponent, conversations, currentConversation, isLoading,
-    currentConversationId, setCurrentConversationId, input, setInput, pendingImages,
+    ConfirmDialogComponent, conversations, currentConversation, isLoading, onExpertSaved,
+    currentConversationId, setCurrentConversationId, input, setInput, attachments,
+    selectedSkill, setSelectedSkill,
     isGenerating, genPhase, genElapsed, streamingContent, editingId, setEditingId,
     editTitle, setEditTitle, contextMenu, setContextMenu, copiedId, editingMessageId,
     setEditingMessageId, editBuffer, setEditBuffer, sidebarCollapsed, setSidebarCollapsed,
     drawerOpen, setDrawerOpen, activeMenuId, setActiveMenuId, sidebarWidth,
     isResizingSidebar, startResizeSidebar, resetSidebarWidth, contextInfo, ctxExpanded,
     setCtxExpanded, reasoningSteps, streamPanelOpen, setStreamPanelOpen,
-    streamingRagSources, streamingRagRetrieval, ragEnabled, ragSourceIds, setRagSourceIds, ragSourcesList,
+    streamingRagSources, ragEnabled, ragSourceIds, setRagSourceIds, ragSourcesList,
     ragPickerOpen, setRagPickerOpen, scrollRef, inputRef, toggleRag,
-    createNewConversation, deleteConversation, startEditTitle, saveTitle, sendMessage,
+    createNewConversation, deleteConversation, startEditTitle, saveTitle, summarizeConversationTitle, sendMessage,
     handleCancel, startEditMessage, regenerate, editMessage, switchBranch,
-    handleKeyDown, handleImageSelect, removeImage, copyMessage, branchTip, navigate
+    handleKeyDown, copyMessage, branchTip, navigate
   } = useChatController()
 
   return (
-    <div className="flex h-full bg-background relative">
+    <div className="flex h-full min-h-0 min-w-0 w-full bg-background relative">
       <ChatSidebar
         drawerOpen={drawerOpen}
         onDrawerClose={() => setDrawerOpen(false)}
@@ -45,6 +46,7 @@ export default function ChatHub() {
         onEditTitleChange={setEditTitle}
         onSaveTitle={saveTitle}
         onStartEditTitle={startEditTitle}
+        onSummarizeTitle={summarizeConversationTitle}
         onDeleteConversation={deleteConversation}
         onCancelEdit={() => setEditingId(null)}
       />
@@ -65,6 +67,13 @@ export default function ChatHub() {
             <Edit3 className="w-3.5 h-3.5 flex-shrink-0 text-black dark:text-white" />
             <span className="text-black dark:text-white">重命名</span>
           </button>
+          <button onClick={() => {
+            void summarizeConversationTitle(contextMenu.conv.id)
+            setContextMenu(null)
+          }} className="w-full px-3 py-2 text-sm flex items-center gap-2 transition-colors text-left hover:bg-accent">
+            <Sparkles className="w-3.5 h-3.5 flex-shrink-0" />
+            <span>提炼标题</span>
+          </button>
           <button
             onClick={() => {
               deleteConversation(contextMenu.conv.id)
@@ -79,13 +88,17 @@ export default function ChatHub() {
       )}
 
       {/* 右侧聊天区域 */}
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-h-0 min-w-0">
         <ChatHeader
           drawerOpen={drawerOpen}
           onToggleDrawer={() => setDrawerOpen((value) => !value)}
           sidebarCollapsed={sidebarCollapsed}
           onToggleSidebar={() => setSidebarCollapsed((value) => !value)}
           conversationTitle={currentConversation?.title}
+          conversationId={currentConversation?.id}
+          expertSnapshot={currentConversation?.metadata?.expert}
+          isGenerating={isGenerating}
+          onExpertSaved={onExpertSaved}
           hasConversation={Boolean(currentConversation)}
           onNewConversation={() => {
             void createNewConversation().then(() => inputRef.current?.focus())
@@ -141,20 +154,21 @@ export default function ChatHub() {
           onToggleStreamPanel={() => setStreamPanelOpen((value) => !value)}
           streamingContent={streamingContent}
           streamingRagSources={streamingRagSources}
-          streamingRagRetrieval={streamingRagRetrieval}
           generationPhase={genPhase}
           generationElapsed={genElapsed}
         />
         <ChatComposer
+          selectedSkill={selectedSkill}
+          onSkillChange={setSelectedSkill}
+          conversationId={currentConversationId}
+          expertSignature={JSON.stringify(currentConversation?.metadata?.expert)}
           inputRef={inputRef}
           input={input}
           onInputChange={setInput}
-          pendingImages={pendingImages}
-          onRemoveImage={removeImage}
-          onImageSelect={handleImageSelect}
+          attachments={attachments}
           onKeyDown={handleKeyDown}
           hasConversation={Boolean(currentConversation)}
-          isGenerating={isGenerating}
+          isGenerating={isGenerating || attachments.processing}
           onSend={sendMessage}
           onCancel={handleCancel}
         />

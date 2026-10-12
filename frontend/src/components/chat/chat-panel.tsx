@@ -1,6 +1,6 @@
 import { apiRequest } from '@/services/api'
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { Bot, ChevronDown, Command, ExternalLink, Loader2, MessageSquare, Send, Settings, Sparkles, User, X } from 'lucide-react'
 import { useAppStore } from '@/stores/appStore'
 import { Button } from '@/components/ui/button'
@@ -11,7 +11,14 @@ import {
   addMessageAPI, createConversationAPI, fetchConversationDetail, updateConversationAPI
 } from '@/hubs/chat/services/chatApi'
 import { chatGenerationManager } from '@/hubs/chat/services/chatGenerationManager'
-import type { ChatContextInfo, Conversation, Message } from '@/hubs/chat/types'
+import { useFollowOutput } from '@/hubs/chat/hooks/useFollowOutput'
+import { useChatAttachments } from '@/hubs/chat/hooks/useChatAttachments'
+import { AttachmentDrafts, ChatFilePicker, FileDropZone, MessageAttachments } from '@/hubs/chat/components/ChatAttachments'
+import { useSlashCommands } from '@/hubs/chat/hooks/useSlashCommands'
+import { SlashCommandMenu } from '@/hubs/chat/components/SlashCommandMenu'
+import { SkillTag } from '@/hubs/chat/components/SkillTag'
+import { messageSkill } from '@/hubs/chat/utils/skillSelection'
+import type { ChatContextInfo, ChatSkill, Conversation, Message } from '@/hubs/chat/types'
 import {
   addTokenUsage,
   appendFinalMessage,
@@ -25,6 +32,9 @@ const QUICK_PROMPTS = [
   { label: '知识综合', prompt: '请帮我把现有研究材料综合成结构化知识，并告诉我需要选择哪些笔记。', icon: '📚' }
 ]
 
+const CompactAssistantBody = lazy(() => import('@/hubs/chat/components/AssistantMessageBody')
+  .then(module => ({ default: module.AssistantMessageBody })))
+
 function contentText(content: Message['content']): string {
   if (typeof content === 'string') return content
   return content.filter(part => part.type === 'text').map(part => part.text || '').join('\n') || '[图片消息]'
@@ -32,18 +42,26 @@ function contentText(content: Message['content']): string {
 
 export function ChatPanel() {
   const navigate = useNavigate()
+  const location = useLocation()
+  const onChatHub = location.pathname === '/chat'
   const conversationId = useAppStore(state => state.chatConversationId)
   const setConversationId = useAppStore(state => state.setChatConversationId)
   const [isOpen, setIsOpen] = useState(false)
   const [input, setInput] = useState('')
+  const [selectedSkill, setSelectedSkill] = useState<ChatSkill | null>(null)
   const [showPrompts, setShowPrompts] = useState(false)
   const [conversation, setConversation] = useState<Conversation | null>(null)
   const [streaming, setStreaming] = useState('')
   const [isGenerating, setIsGenerating] = useState(false)
   const [configured, setConfigured] = useState<boolean | null>(null)
   const [error, setError] = useState('')
+  const attachments = useChatAttachments(conversationId)
+  const sendingRef = useRef(false)
   const scrollRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const slash = useSlashCommands({ input, setInput, inputRef, conversationId,
+    selectedSkill, setSelectedSkill,
+    expertSignature: JSON.stringify(conversation?.metadata?.expert), disabled: isGenerating || !isOpen })
   const conversationRef = useRef<Conversation | null>(null)
   conversationRef.current = conversation
 
@@ -93,7 +111,7 @@ export function ChatPanel() {
         let metadataToPersist: Record<string, any> | null = null
         if (previous && contextWithUsage) {
           const metadata = { ...(previous.metadata || {}), context: contextWithUsage }
-          metadataToPersist = metadata
+          metadataToPersist = { context: contextWithUsage }
           conversationRef.current = { ...previous, metadata }
           setConversation(current => current?.id === conversationId
             ? { ...current, metadata }
@@ -128,15 +146,9 @@ export function ChatPanel() {
     return unsubscribe
   }, [conversationId, load])
 
-  useEffect(() => {
-    if (!isOpen) return
-    const timer = window.setTimeout(() => {
-      const viewport = scrollRef.current?.querySelector<HTMLElement>('[data-radix-scroll-area-viewport]')
-      if (viewport) viewport.scrollTop = viewport.scrollHeight
-      inputRef.current?.focus()
-    }, 30)
-    return () => window.clearTimeout(timer)
-  }, [conversation?.messages, streaming, isOpen])
+  useFollowOutput(scrollRef, conversationId, conversation?.messages, streaming, isOpen)
+  useEffect(() => { if (onChatHub) setIsOpen(false) }, [onChatHub])
+  useEffect(() => { if (isOpen) inputRef.current?.focus() }, [isOpen])
 
   const ensureConversation = async (): Promise<Conversation> => {
     if (conversationId) {
@@ -158,21 +170,28 @@ export function ChatPanel() {
 
   const send = async () => {
     const text = input.trim()
-    if (!text || isGenerating) return
-    setError(''); setInput(''); setShowPrompts(false)
+    if ((!text && !attachments.drafts.length) || isGenerating || attachments.processing || sendingRef.current) return
+    sendingRef.current = true
+    setError(''); setShowPrompts(false)
     try {
       const current = await ensureConversation()
-      const message: Message = { id: generateId(), role: 'user', content: text, timestamp: Date.now() }
+      const prepared = await attachments.prepare(current.id)
+      const body = text || (prepared.attachments.length ? '请概括附件的主要内容。' : '')
+      const message: Message = { id: generateId(), role: 'user',
+        content: prepared.images.length ? [...(body ? [{ type: 'text' as const, text: body }] : []), ...prepared.images] : body,
+        timestamp: Date.now(), metadata: { ...(selectedSkill ? { skill: selectedSkill } : {}), attachments: prepared.attachments } }
       if (!await addMessageAPI(current.id, message)) throw new Error('保存消息失败')
       const messages = [...current.messages, message]
       setConversation({ ...current, messages })
-      if (messages.filter(item => item.role === 'user').length === 1) {
-        await updateConversationAPI(current.id, { title: text.slice(0, 20) + (text.length > 20 ? '…' : '') })
-      }
       setIsGenerating(true)
+      setInput('')
+      attachments.clear()
+      setSelectedSkill(null)
       void chatGenerationManager.start(messages, current.id)
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '发送失败')
+    } finally {
+      sendingRef.current = false
     }
   }
 
@@ -181,11 +200,11 @@ export function ChatPanel() {
   return <>
     <button aria-label="打开 AI 助手" onClick={() => setIsOpen(true)} className={cn(
       'fixed bottom-6 right-6 z-50 flex h-14 w-14 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-lg transition-all hover:shadow-xl',
-      isOpen ? 'scale-0 opacity-0' : 'scale-100 opacity-100')}>
+      isOpen || onChatHub ? 'pointer-events-none scale-0 opacity-0' : 'scale-100 opacity-100')}>
       <MessageSquare className="h-6 w-6" />
     </button>
     <div className={cn(
-      'fixed bottom-6 right-6 z-50 flex h-[620px] w-96 flex-col rounded-2xl border bg-card shadow-2xl transition-all',
+      'fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-50 flex h-[min(620px,calc(100dvh-2rem))] w-[min(384px,calc(100vw-2rem))] flex-col rounded-2xl border bg-card shadow-2xl transition-all',
       isOpen ? 'scale-100 opacity-100' : 'pointer-events-none scale-0 opacity-0')}>
       <div className="flex items-center justify-between rounded-t-2xl border-b bg-primary/5 p-4">
         <div className="flex items-center gap-2"><div className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary"><Bot className="h-5 w-5 text-primary-foreground" /></div>
@@ -204,7 +223,14 @@ export function ChatPanel() {
           {visibleMessages.map(message => <div key={message.id} className={cn('flex gap-3', message.role === 'user' && 'flex-row-reverse')}>
             <div className={cn('flex h-8 w-8 shrink-0 items-center justify-center rounded-lg', message.role === 'user' ? 'bg-primary' : 'bg-muted')}>
               {message.role === 'user' ? <User className="h-4 w-4 text-primary-foreground" /> : <Bot className="h-4 w-4" />}
-            </div><div className={cn('max-w-[80%] whitespace-pre-wrap rounded-2xl px-4 py-2 text-sm', message.role === 'user' ? 'bg-primary text-primary-foreground' : 'bg-muted')}>{message.role === 'assistant' ? stripAssistantLeadingBreaks(contentText(message.content)) : contentText(message.content)}</div>
+            </div><div className={cn('max-w-[80%] whitespace-pre-wrap rounded-2xl px-4 py-2 text-sm', message.role === 'user' ? 'bg-primary text-primary-foreground' : 'bg-muted')}>
+              {messageSkill(message) && <div className="mb-2"><SkillTag skill={messageSkill(message)!} /></div>}
+              <MessageAttachments attachments={message.metadata?.attachments} conversationId={conversationId || undefined} />
+              {Array.isArray(message.content) && message.content.filter(part => part.type === 'image_url').map((part, i) =>
+                <img key={i} src={part.image_url?.url} alt="用户上传图片" className="mb-2 max-w-full rounded" />)}
+              {message.role === 'assistant'
+                ? <Suspense fallback={contentText(message.content)}><CompactAssistantBody content={message.content} sources={message.metadata?.ragSources} reasoning={message.metadata?.reasoning} retrieval={message.metadata?.ragRetrieval} /></Suspense>
+                : contentText(message.content)}</div>
           </div>)}
           {(isGenerating || streaming) && <div className="flex gap-3"><div className="flex h-8 w-8 items-center justify-center rounded-lg bg-muted"><Bot className="h-4 w-4" /></div>
             <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl bg-muted px-4 py-2 text-sm">{stripAssistantLeadingBreaks(streaming) || <Loader2 className="h-4 w-4 animate-spin" />}</div></div>}
@@ -217,9 +243,18 @@ export function ChatPanel() {
       </div>}
       <div className="space-y-2 border-t p-4"><Button variant="ghost" size="sm" className="text-muted-foreground" onClick={() => setShowPrompts(value => !value)}>
         <Command className="mr-1 h-4 w-4" />提示词<ChevronDown className={cn('ml-1 h-3 w-3 transition-transform', showPrompts && 'rotate-180')} /></Button>
-        <div className="flex gap-2"><Input ref={inputRef} value={input} onChange={event => setInput(event.target.value)}
-          onKeyDown={event => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void send() } }} placeholder="输入消息……" />
-          <Button size="icon" disabled={!input.trim() || isGenerating || configured === false} onClick={() => void send()}>{isGenerating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}</Button></div>
+        <FileDropZone disabled={isGenerating || attachments.processing} onFiles={attachments.add}>
+        <AttachmentDrafts drafts={attachments.drafts} error={attachments.error} disabled={isGenerating || attachments.processing} onRemove={attachments.remove} />
+        <div className="relative flex items-center gap-2"><SlashCommandMenu {...slash} />
+          <ChatFilePicker disabled={isGenerating || attachments.processing} onFiles={attachments.add} />
+          <div className="min-w-0 flex-1 rounded-lg border bg-background px-2 py-1 focus-within:ring-2 focus-within:ring-primary/20">
+          {slash.selectedSkill && <SkillTag skill={slash.selectedSkill} onRemove={slash.removeSkill} disabled={isGenerating} />}
+          <Input className="h-8 border-0 px-1 shadow-none focus-visible:ring-0" ref={inputRef} value={input} onChange={event => setInput(event.target.value)}
+          {...slash.inputAttributes} onFocus={slash.onFocus} onBlur={slash.onBlur}
+          onKeyDown={event => { if (slash.onKeyDown(event) || event.nativeEvent.isComposing || event.keyCode === 229) return
+            if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void send() } }} placeholder={slash.placeholder ?? '输入消息，/ 查看命令'} /></div>
+          <Button size="icon" disabled={(!input.trim() && !attachments.drafts.length) || slash.needsArgument || isGenerating || attachments.processing || configured === false} onClick={() => void send()}>{isGenerating || attachments.processing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}</Button></div>
+        </FileDropZone>
       </div>
     </div>
   </>

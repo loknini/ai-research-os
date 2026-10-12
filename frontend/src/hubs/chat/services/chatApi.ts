@@ -1,6 +1,7 @@
 import type { RagRetrieval } from '@/types/rag'
 import { apiRequest, openEventStream } from '@/services/api'
 import { Conversation, Message, ToolResult, RagSource, TokenUsage } from '../types'
+import { messageSkill } from '../utils/skillSelection'
 
 // 书签式小 JSON 接口统一 15s 超时：后端抖动时快速失败，由调用方决定降级，
 // 避免 sendMessage 这类关键链路被某个慢请求 hang 住整条流水线。
@@ -29,7 +30,8 @@ const streamChatCompletion = async (
   onRagSources?: (sources: RagSource[], mode: string) => void,
   onRetrieving?: () => void,
   onUsage?: (usage: TokenUsage) => void,
-  onRagRetrieval?: (retrieval: RagRetrieval) => void
+  onRagRetrieval?: (retrieval: RagRetrieval) => void,
+  conversationId?: string,
 ): Promise<void> => {
   // 从后端 result payload 中提取可读摘要（优先 error，其次 message，再截断 results）
   const summarizeToolResult = (tool: string, raw: any): string => {
@@ -59,6 +61,13 @@ const streamChatCompletion = async (
       },
       body: JSON.stringify({
         messages: apiMessages,
+        conversationId,
+        attachment_ids: [...new Set(messages.filter(message => message.role === 'user')
+          .flatMap(message => (message.metadata?.attachments || []).map((attachment: { id: string }) => attachment.id)))],
+        skill: (() => {
+          const selected = messageSkill([...messages].reverse().find(message => message.role === 'user'))
+          return selected ? { name: selected.name } : undefined
+        })(),
         rag_enabled: rag?.enabled ?? false,
         rag_source_ids: rag?.sourceIds ?? null,
       }),
@@ -134,7 +143,7 @@ const streamChatCompletion = async (
               }
               break
             case 'error':
-              onError?.(parsed.error || 'Unknown error')
+              onError?.(parsed.error || parsed.message || 'Unknown error')
               return
             case 'context':
               if (parsed.estimated_tokens !== undefined) {
@@ -258,6 +267,17 @@ const updateConversationAPI = async (id: string, updates: Partial<Conversation>)
   return data.success
 }
 
+const summarizeConversationTitleAPI = async (id: string, force = false): Promise<string | null> => {
+  const response = await fetchWithTimeout(`/api/conversations/${id}/summarize-title`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force }),
+  })
+  const data = await response.json()
+  if (!data.success) throw new Error(data.message || '暂时无法提炼标题')
+  return data.success && data.applied && typeof data.title === 'string' ? data.title : null
+}
+
 const deleteConversationAPI = async (id: string): Promise<boolean> => {
   const response = await apiRequest(`/api/conversations/${id}`, {
     method: 'DELETE'
@@ -331,6 +351,7 @@ export {
   fetchConversationDetail,
   createConversationAPI,
   updateConversationAPI,
+  summarizeConversationTitleAPI,
   deleteConversationAPI,
   addMessageAPI,
   updateMessageAPI,

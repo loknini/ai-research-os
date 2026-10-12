@@ -1,5 +1,5 @@
 import type { RagRetrieval } from '@/types/rag'
-import { streamChatCompletion, addMessageAPI } from './chatApi'
+import { streamChatCompletion, addMessageAPI, summarizeConversationTitleAPI } from './chatApi'
 import { useGenerationStore } from '@/stores/generationStore'
 import { generateId, stripToolCallTrace } from '@/utils'
 import type {
@@ -12,6 +12,7 @@ import type {
 } from '../types'
 import { addTokenUsage, appendAssistantDelta, stripAssistantLeadingBreaks } from '../messageUtils'
 import { StreamingTextPacer } from '../streamingTextPacer'
+import { messageSkill } from '../utils/skillSelection'
 
 export type GenStatus = 'running' | 'completed' | 'failed' | 'cancelled'
 
@@ -134,11 +135,15 @@ class ChatGenerationManager {
     }
 
     const genId = `chat-${conversationId}-${Date.now()}`
+    const lastUser = [...messagesForLLM].reverse().find(message => message.role === 'user')
+    const userText = typeof lastUser?.content === 'string' ? lastUser.content
+      : (lastUser?.content ?? []).filter(part => part.type === 'text').map(part => part.text ?? '').join('\n')
+    const explicitSkill = !!messageSkill(lastUser) || /^\/skill (?=\s*\S)/u.test(userText.trim())
     const state: ActiveGeneration = {
       conversationId,
       genId,
       status: 'running',
-      phase: rag?.enabled ? 'retrieving' : 'writing',
+      phase: explicitSkill ? 'working' : rag?.enabled ? 'retrieving' : 'writing',
       streamingContent: '',
       reasoningSteps: [],
       hadError: false,
@@ -274,7 +279,8 @@ class ChatGenerationManager {
           retrievalRef = retrieval
           state.ragRetrieval = retrieval
           this.notify(conversationId)
-        }
+        },
+        conversationId,
       )
 
       // 用户主动取消（目前仅 cancel() 触发）→ 不保存半成品
@@ -287,8 +293,7 @@ class ChatGenerationManager {
         return
       }
 
-      // A single network read may contain many SSE events. Drain them across
-      // timer tasks before persisting and replacing the live message.
+      // Publish the remaining coalesced delta before replacing the live message.
       await textPacer.drain()
 
       // 流式结束：构建 assistant 消息并落库
@@ -330,6 +335,14 @@ class ChatGenerationManager {
       }
       this.notify(conversationId)
       this.scheduleClear(conversationId)
+      if (!state.hadError && messagesForLLM.filter((message) => message.role === 'user').length === 1) {
+        // 在回答落库、发布完成状态之后提炼标题，不阻塞生成或依赖当前 Hub 是否挂载。
+        void summarizeConversationTitleAPI(conversationId).then((title) => {
+          if (title) window.dispatchEvent(new CustomEvent('chat-title-updated', {
+            detail: { conversationId, title },
+          }))
+        }).catch((error) => console.warn('Conversation title summary failed:', error))
+      }
     } catch (e) {
       textPacer.cancel()
       console.error('chat generation failed', e)

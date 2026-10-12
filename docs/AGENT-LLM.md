@@ -12,7 +12,7 @@ Git 项目在独立 worktree/分支中运行，普通目录复制到受控副本
 
 `backend/server/agents/teams.py` 负责加载版本控制内的内置团队、校验用户团队、解析当前空间的论文/笔记上下文，并按边数组顺序拼装汇合输入。`agents/runner.py` 在旧顺序 `roles` 入口之外增加静态 DAG 拓扑调度：ready 节点在团队 `maxConcurrency`（1–4）内并行执行，节点状态和输出写入 `agent_run_nodes`。
 
-团队节点可覆盖模型、temperature、maxTokens，且只能看到 `allowedTools` 白名单。工具安全等级仍由注册表决定，团队不能降级策略。JSON Schema 输出由 `jsonschema` 校验，首次失败后执行一次无工具修复；仍失败则节点失败，后代跳过，主要输出未完成时整次运行失败。
+团队节点可覆盖模型、temperature、maxTokens，工具展示及实际执行均受 `allowedTools` 白名单限制。工具安全等级仍由注册表决定，团队不能降级策略。JSON Schema 输出由 `jsonschema` 校验，首次失败后执行一次无工具修复；仍失败则节点失败，后代跳过，主要输出未完成时整次运行失败。
 
 内置定义位于 `backend/resources/agents/teams/*.json`，用户团队和角色模板按
 space-key 入库。每次运行保存团队与输入上下文快照；
@@ -75,28 +75,41 @@ endpoint = LLM_BASE_URL.rstrip("/") + LLM_HTTP_PATH
 
 ## 2. Chat 的 ReAct 循环
 
-`scripts/chat_agent_stream.py` 导出被 `routers/chat.py` 直接复用的四件套：`SYSTEM_PROMPT` / `TOOLS` / `execute_tool()` / `is_skill_tool()`。
+`scripts/chat_agent_stream.py` 导出被 `routers/chat.py` 复用的系统提示、`get_chat_tools()`、`execute_tool()` 与 `is_skill_tool()`；历史 `TOOLS` 导出保留，但请求使用最新清单。
 
-### 2.1 内置工具（5 个静态）
+### 2.1 Chat 与 Agent 的能力边界
+
+普通 Chat 负责问答、解释、代码示例、检索和用户明确要求的创建操作。编程请求默认返回代码与解释；运行代码、修改文件和多步骤任务引导用户进入 `/teams` 配置并发起 Agent，不自动创建后台任务。
 
 | 工具 | 作用 |
 |---|---|
-| `fetch_papers` | 按关键词抓取 arXiv 论文并入库 |
-| `create_task` | 创建任务 |
-| `create_project` | 创建软件项目 |
-| `create_note` | 创建笔记 |
+| `web_search` | 联网查询（已启用技能） |
+| `arxiv_reader` | 获取 arXiv 论文元数据（已启用技能） |
+| `create_task` | 用户明确要求时创建任务 |
+| `create_project` | 用户明确要求时创建软件项目 |
+| `create_note` | 用户明确要求时创建笔记 |
 | `get_stats` | 汇总各模块统计数据 |
 
-`TOOLS` 数组在运行时会把 SkillBridge 扫到的 **tool 型技能动态并入**，因此模型看到的工具集 = 5 个静态 + N 个已启用技能。
+`services/chat_tools.py` 维护显式清单，排除 dangerous 工具；新注册工具或技能不会自动进入 Chat。请求读取当前启用状态，执行器再次校验。模型越界调用会补齐失败结果并进入无工具收尾；自定义系统提示、旧会话与 `/skill` 都不能绕过执行范围。创建操作的用户意图由系统提示约束，服务端不使用关键词猜测授权。
+
+Chat 使用 `auto`，不创建审批任务；`AGENT_REQUIRE_APPROVAL_TOOLS` 的部署级强制覆盖仍有效，无审批通道时拒绝执行。`AGENT_APPROVAL_MODE` 适用于旧角色 Agent；团队使用团队自身的审批模式。
+
+Agent 直接从全局注册表获取工具，再按节点白名单限制执行。`run_python` 与 `code_review` 等工作流能力只提供给 Agent；危险工具仍须 strict 模式及用户审批。技能管理页由管理员直接调用注册表，可以测试所有已启用技能，不受 Chat 清单限制。
 
 ### 2.2 单轮流程
+
+新会话不再截取首条提问作为标题。首轮回答落库后，生成管理器异步调用
+`POST /api/conversations/{id}/summarize-title`，使用当前分支问答提炼主题，不阻塞回答完成。
+自动命名仅处理「新对话」，手动命名保持不变；列表菜单的「提炼标题」通过 `force: true`
+处理已有会话。写回同时校验旧标题和当前叶子，生成期间发生重命名、新消息或分支切换则不覆盖；
+不修改会话 metadata。模型不可用时保留原标题，可稍后手动重试。
 
 ```
 用户消息
  → 载入会话历史
  → 注入该空间持久记忆（data/memory/<space_id>.md）
  → 估算 token，超过当前模型的 contextWindow（未配置时回落 512000；Agent 另用 AGENT_CONTEXT_TOKEN_LIMIT）时调 LLM 压缩早期历史
- → stream_llm(messages, tools=TOOLS)
+ → stream_llm(messages, tools=get_chat_tools())
     ├─ 文本 delta      → SSE data: {"type":"text"}
     └─ tool_calls      → {"type":"tool_start"} → execute_tool() → {"type":"tool_result"}
                           → 结果回填 messages，再次进入 stream_llm（多轮循环）
@@ -110,7 +123,7 @@ endpoint = LLM_BASE_URL.rstrip("/") + LLM_HTTP_PATH
 最终收尾等多次模型请求的供应商 usage 相加，并记录请求次数。`LLMClient` 对同一次
 流中可能重复出现的累计 usage 只采用最后一份，避免兼容供应商造成重复计数。
 
-`/skill <name> <args>` 开头的消息会短路整个 LLM 循环，直接调用技能。
+`/skill <name> <args>` 开头的消息在查询改写和 RAG 检索之前识别，本轮跳过自动文档检索与查询嵌入，不改变会话保存的知识增强设置。仅直接调用 Chat 清单内已启用的技能；其他技能返回可见的能力说明与专家团队入口，不执行。执行结果以配对的工具消息连同用户问题和对话历史传给 LLM 总结，网页与论文内容只作为不可信事实证据；指令型技能正文注入系统提示。前端起始显示工具处理阶段，不显示「正在检索文档」，本轮 `rag_sources` 返回 `enabled: false`。
 
 工具循环由 `services/chat_guard.py` 做请求级保护：最多 6 轮模型推理、最多 8 次
 实际工具执行，`web_search` 最多 4 次；完全相同的工具与参数不会重复执行，连续失败
@@ -121,6 +134,51 @@ OpenAI 兼容端点不会因缺少 `tool_call_id` 而拒绝收尾请求。
 分块过滤，前端在实时渲染和落库前再做一次防御性清理。生产界面不展示或保存
 “原始工具调用痕迹”调试面板；达到安全上限后若模型仍不能生成自然语言，会返回
 明确的可见错误，而不是空白回复。
+
+对话中的检索详情默认隐藏，完成的消息提供「查看检索详情」入口；流式回答不插入详情面板。
+检索快照仍随消息保存，实际引用与原文定位照常展示，设置页的检索测试继续显示完整指标。
+
+Chat 的 RAG 查询构造在 `services/chat_retrieval.py`：自足的问题直接检索；依赖前文的追问仅用最近 4 条用户/助手消息补全主题，忽略图片与大段代码，通过现有 LLM 客户端生成独立查询。模型调用超时为 4 秒，外层等待最多 4.5 秒；失败时使用有界用户主题与最近回答要点。`question` 保留原提问，`searchQuery` 为实际用于向量、关键词和精排的查询，`queryStrategy` 与 `queryRewriteMs` 记录改写及兜底。聊天检索总耗时包含改写，设置页的单问题检索不改写。
+
+嵌入通过 `asyncio.to_thread` 执行，模型缓存仍按后端进程独立持有。`queryEmbeddingDetails` 区分冷启动、加载/等待和分词/推理耗时，并记录设备和进程号；每个新进程首次请求仍需加载本地模型。聊天上下文状态只在生成期间更新界面，完成时再持久化，避免每个流式字符写库。
+
+正文使用 `remark-math` 与 `rehype-katex`，字体和 CSS 随前端构建存放本地。兼容美元与 LaTeX 括号分隔符，代码不做公式分隔符替换，引用角标在 Markdown AST 正文文本中转换，不污染公式/代码。长块公式仅在消息内部横向滚动。
+
+联网工具没有因 RAG 而关闭。Chat 每次请求读取已启用技能及会话专家工具子集，模型按 `tool_choice: auto` 选择调用；提示明确要求联网/查证/时效问题使用可用的 `web_search`。用户可在聊天顶部专家设置中启用网络搜索，也可用 `/skill web_search {"query":"关键词"}` 显式调用；若技能未启用，则需在设置的技能管理中启用。
+
+完整聊天页与浮动聊天都支持 `/` 技能菜单：输入 `/` 或 `/skill` 展示当前可用的技能，按名称筛选，方向键选择、Enter/Tab 选中、Esc 关闭。菜单每项一行显示名称和一句用途，窄屏省略用途、悬停查看全文；选中后清除命令前缀，在输入框显示可删除的技能标签并继续输入自然语言，空内容不能发送，空输入按 Backspace 可移除标签。中文输入法的 Enter 不会选择技能或发送消息。
+
+技能选择保存于用户消息 `metadata.skill = {name, title}`，正文保持原问题；请求只从最新用户消息读取 `skill: {name}`，因此历史技能不影响下一条普通提问，编辑重答与重新生成保留原选择。后端将网页链接映射为 `web_search.url`，将 arXiv ID/链接映射为 `arxiv_reader.arxiv_id`，其他文本映射为 `query`；执行前仍校验当前技能与专家范围，原始 `/skill <name> <JSON>` 保留兼容。
+
+两个聊天入口支持选择与拖拽图片、PDF。附件先留在输入草稿，发送时逐份上传 PDF 并在工作线程中串行解析，状态显示上传/解析/失败；失败保留草稿可重试。每次最多 5 个附件，图片最多 10 MB，PDF 最多 25 MB / 200 页，每会话最多 20 份 PDF；无文本的 PDF 消息默认为概括附件。扫描版、加密或损坏文件明确报错，不自动启用 OCR。
+
+PDF 仅作为当前会话分支上下文，不进入全局 RAG，不创建嵌入、重建或知识库文档。短文在预算内完整提供；长文基于当前问题和最近对话做附件内 BM25 排序并补相邻片段，概括请求分散选取全文片段。正文总预算 16000 字符，未覆盖全文时提示模型说明局限。请求从分支用户消息的 `metadata.attachments` 收集 ID，编辑和重生成保留关联，跨会话/空间 ID 被后端拒绝；实际引用复用页码、章节、坐标预览。会话删除级联清除记录与原文件/解析缓存。
+
+流式渲染由 `StreamingTextPacer` 合并 50ms 内的增量，不制造额外的逐字队列，结束和工具边界立即刷出剩余文本。已完成回答由 memo 复用；`StreamingMessageContent` 根据 Markdown AST 的顶层块边界复用已完成段落、列表、表格和公式，未闭合代码块暂缓高亮，跨块引用退回整篇解析。最终回答仍完整解析；`useFollowOutput` 在动画帧内滚动且尊重读者上翻。`services/chat_stream.py` 将阻塞模型读取移到工作线程，每次只允许一个在途读取，退出时关闭生成器；工具执行与上下文压缩同样不占用事件循环。
+
+菜单按需读取 `GET /api/chat/commands?conversationId=…`，与实际 Chat 共用 `_scoped_chat_tools` 过滤，在会话、专家配置或空间变更后重新读取，忽略过期响应。只包含已启用的技能与本会话允许的工具，排除普通 CRUD 工具与 Agent 专属技能；端点为当前空间的只读能力，无需管理员权限。前端实现为共享 `useSlashCommands` 与 `SlashCommandMenu`，未引入命令面板依赖。
+
+### 2.3 会话专家模板与配置快照
+
+聊天顶部的专家名称按钮打开「本会话专家」，可选择模板并编辑名称、专业领域、专家指引、语言、风格与工具子集。
+内置研究助手、机器学习导师、论文评阅专家、代码讲解专家；自定义模板支持另存、更新和删除，同空间共享。
+点击「应用到本会话」才写入独立配置快照；保存模板本身不改变当前或其他会话。
+
+v7 新增 `chat_expert_templates`，以 `space_id` 过滤所有读写；内置模板只读，留在代码中。
+`conversation.metadata.expert` 保存 `{version, templateId, templateUpdatedAt, savedAt, config}`，
+其中 config 是完整副本。模板变更或删除不回写已有会话；手动应用时才替换该会话快照。
+新会话默认保存研究助手快照；旧会话没有配置时保留普通 Chat 行为，首次配置时保存快照。
+
+完整聊天页和浮动聊天窗的生成管理器都发送 `conversationId`；后端按空间直接读取元数据，
+拼装基础提示、专家指引、Chat 能力边界、记忆和检索资料。存在专家快照时以快照为准，不接受临时 system_prompt 覆盖。
+工具配置 `null` 表示普通 Chat 默认清单，`[]` 表示禁用全部工具；广告清单和实际调用、`/skill` 均受子集约束，
+还需满足技能启停与部署策略。专家指引不能授权代码执行或工作流，执行任务继续由专家团队发起。
+
+知识增强开关与来源保存在独立 `metadata.rag`，在聊天顶部选择；不随专家模板切换而重置。
+普通 metadata 更新按字段合并，专家快照只能经专用接口修改，避免上下文统计或旧客户端恢复旧配置。
+生成期间禁用专家编辑，配置变更作用于下一次请求。聊天正文和输入字号 14px，代码 13px；内容区随聊天面板宽度伸缩，
+消息与输入左右各留 3%（至少 12px），无固定最大宽度。聊天滚动区覆盖 Radix 的内部 table 布局，避免长正文撑宽并裁切头像；
+长代码与表格在块内横向滚动。小于 768px 时主导航自动显示为图标栏，恢复宽屏后保留原来的展开偏好。
 
 ---
 

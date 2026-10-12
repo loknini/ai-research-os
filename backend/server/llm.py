@@ -17,7 +17,9 @@ Base URL 应包含 OpenAI 兼容接口常用的 ``/v1`` 前缀。
 from __future__ import annotations
 
 import json
+import os
 import socket
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Generator, List, Optional
@@ -343,6 +345,7 @@ class LLMClient:
         revision: str = "",
         is_query: bool = False,
         query_instruction: str = "",
+        diagnostics: Optional[Dict[str, Any]] = None,
     ) -> Optional[List[List[float]]]:
         """只使用指定嵌入空间；失败返回 None，绝不偷偷切换模型。"""
         if not texts:
@@ -352,7 +355,8 @@ class LLMClient:
             try:
                 return self._try_local_embed(
                     texts, eff, model_path=model, revision=revision,
-                    is_query=is_query, query_instruction=query_instruction)
+                    is_query=is_query, query_instruction=query_instruction,
+                    diagnostics=diagnostics)
             except TypeError:
                 # 兼容测试/扩展里仍按旧二参签名 monkeypatch 的实现。
                 return self._try_local_embed(texts, eff)
@@ -364,6 +368,7 @@ class LLMClient:
         self, texts: List[str], eff: Dict[str, Any], *,
         model_path: str = "", revision: str = "", is_query: bool = False,
         query_instruction: str = "",
+        diagnostics: Optional[Dict[str, Any]] = None,
     ) -> Optional[List[List[float]]]:
         """尝试本地嵌入（provider=local 且模型已配置时）。"""
         model_path = model_path or (eff.get("embedLocalModel") or "").strip()
@@ -373,11 +378,22 @@ class LLMClient:
         try:
             from .rag.local_embed import get_local_embedder
             embedder = get_local_embedder()
-            if not embedder.load(model_path, revision=revision):
+            started = time.perf_counter()
+            if diagnostics is not None:
+                diagnostics.update(coldStart=not embedder.matches_model(model_path, revision), workerPid=os.getpid())
+            loaded = embedder.load(model_path, revision=revision)
+            if diagnostics is not None:
+                diagnostics.update(modelLoadMs=round((time.perf_counter() - started) * 1000, 3),
+                                   device=embedder.device_name)
+            if not loaded:
                 return None
-            return embedder.embed(
+            started = time.perf_counter()
+            vectors = embedder.embed(
                 texts, is_query=is_query,
                 instruction=query_instruction or (eff.get("embedQueryInstruction") or ""))
+            if diagnostics is not None:
+                diagnostics["inferenceMs"] = round((time.perf_counter() - started) * 1000, 3)
+            return vectors
         except Exception:
             return None
 

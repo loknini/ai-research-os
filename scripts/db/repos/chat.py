@@ -166,7 +166,7 @@ async def insert_conversation(conversation: Dict[str, Any], space_id: str = DEFA
             leaf_id = messages[-1]['id'] if messages else None
             await conn.execute(
                 'INSERT INTO conversations (id, title, current_leaf_id, created_at, updated_at, metadata, space_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                (conversation['id'], conversation.get('title', '新对话'), leaf_id,
+                (conversation['id'], conversation.get('title', '新对话'), None,
                  conversation['createdAt'], conversation['updatedAt'],
                  json.dumps(conversation.get('metadata', {})), space_id))
             prev_id: Optional[str] = None
@@ -175,9 +175,14 @@ async def insert_conversation(conversation: Dict[str, Any], space_id: str = DEFA
                     INSERT INTO chat_messages (id, conversation_id, parent_id, role, content, timestamp, metadata, space_id)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (
-                    msg['id'], conversation['id'], prev_id, msg['role'], msg['content'],
+                    msg['id'], conversation['id'], prev_id, msg['role'], _encode_chat_content(msg['content']),
                     msg['timestamp'], json.dumps(msg.get('metadata', {})), space_id))
                 prev_id = msg['id']
+            if leaf_id:
+                await conn.execute(
+                    'UPDATE conversations SET current_leaf_id = ? WHERE id = ? AND space_id = ?',
+                    (leaf_id, conversation['id'], space_id),
+                )
             return True
     except Exception as e:
         print(f"Insert conversation error: {e}")
@@ -196,7 +201,7 @@ async def update_conversation(conversation_id: str, updates: Dict[str, Any], spa
                 rowcount += cur.rowcount
             if 'metadata' in updates:
                 cur = await conn.execute(
-                    'UPDATE conversations SET metadata = ?, updated_at = ? WHERE id = ? AND space_id = ?',
+                    'UPDATE conversations SET metadata = json_patch(COALESCE(metadata, \'{}\'), ?), updated_at = ? WHERE id = ? AND space_id = ?',
                     (json.dumps(updates['metadata']), int(datetime.now().timestamp() * 1000), conversation_id, space_id))
                 rowcount += cur.rowcount
             if 'updatedAt' in updates:
@@ -210,6 +215,68 @@ async def update_conversation(conversation_id: str, updates: Dict[str, Any], spa
         return False
 
 
+async def update_conversation_title_if_current(
+    conversation_id: str, title: str, *, expected_title: str,
+    expected_leaf_id: Optional[str], space_id: str = DEFAULT_SPACE,
+) -> bool:
+    """模型调用期间发生重命名、分支切换或新消息时，不覆盖新的会话状态。"""
+    async with get_db() as conn:
+        cursor = await conn.execute(
+            'UPDATE conversations SET title = ?, updated_at = ? '
+            'WHERE id = ? AND space_id = ? AND title = ? AND current_leaf_id IS ?',
+            (title, int(datetime.now().timestamp() * 1000), conversation_id,
+             space_id, expected_title, expected_leaf_id),
+        )
+        return cursor.rowcount > 0
+
+
+async def get_conversation_settings(conversation_id: str, space_id: str = DEFAULT_SPACE) -> Optional[Dict[str, Any]]:
+    """Read settings without loading the message tree on every completion request."""
+    async with get_db() as conn:
+        row = await _fetchone(conn, "SELECT metadata FROM conversations WHERE id = ? AND space_id = ?", (conversation_id, space_id))
+        return _coerce_json_field(row["metadata"]) if row else None
+
+
+async def set_conversation_expert(conversation_id: str, snapshot: Dict[str, Any], space_id: str = DEFAULT_SPACE) -> bool:
+    """Replace only the expert snapshot, preserving concurrent context/RAG updates."""
+    async with get_db() as conn:
+        cursor = await conn.execute(
+            "UPDATE conversations SET metadata = json_set(COALESCE(metadata, '{}'), '$.expert', json(?)), "
+            "updated_at = ? WHERE id = ? AND space_id = ?",
+            (json.dumps(snapshot, ensure_ascii=False), int(time.time() * 1000), conversation_id, space_id),
+        )
+        return cursor.rowcount > 0
+
+
+async def list_chat_expert_templates(space_id: str = DEFAULT_SPACE) -> List[Dict[str, Any]]:
+    async with get_db() as conn:
+        rows = await _fetchall(conn, "SELECT * FROM chat_expert_templates WHERE space_id = ? ORDER BY updated_at DESC", (space_id,))
+        return [{"id": row["id"], "config": json.loads(row["config"]), "createdAt": row["created_at"],
+                 "updatedAt": row["updated_at"], "builtin": False} for row in rows]
+
+
+async def save_chat_expert_template(template_id: str, config: Dict[str, Any], *, create: bool, space_id: str = DEFAULT_SPACE) -> bool:
+    now = int(time.time() * 1000)
+    async with get_db() as conn:
+        if create:
+            cursor = await conn.execute(
+                "INSERT INTO chat_expert_templates (id, space_id, config, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (template_id, space_id, json.dumps(config, ensure_ascii=False), now, now),
+            )
+        else:
+            cursor = await conn.execute(
+                "UPDATE chat_expert_templates SET config = ?, updated_at = ? WHERE id = ? AND space_id = ?",
+                (json.dumps(config, ensure_ascii=False), now, template_id, space_id),
+            )
+        return cursor.rowcount > 0
+
+
+async def delete_chat_expert_template(template_id: str, space_id: str = DEFAULT_SPACE) -> bool:
+    async with get_db() as conn:
+        cursor = await conn.execute("DELETE FROM chat_expert_templates WHERE id = ? AND space_id = ?", (template_id, space_id))
+        return cursor.rowcount > 0
+
+
 async def delete_conversation(conversation_id: str, space_id: str = DEFAULT_SPACE) -> bool:
     """删除对话（关联消息随外键级联删除；严格限定本空间）"""
     try:
@@ -219,6 +286,18 @@ async def delete_conversation(conversation_id: str, space_id: str = DEFAULT_SPAC
     except Exception as e:
         print(f"Delete conversation error: {e}")
         return False
+
+
+async def delete_conversation_with_attachments(conversation_id: str, space_id: str = DEFAULT_SPACE):
+    """Lock before listing attachments so concurrent uploads cannot escape cleanup."""
+    async with get_db() as conn:
+        await conn.execute("BEGIN IMMEDIATE")
+        rows = await _fetchall(conn,
+            "SELECT id FROM chat_attachments WHERE conversation_id = ? AND space_id = ?",
+            (conversation_id, space_id))
+        cursor = await conn.execute("DELETE FROM conversations WHERE id = ? AND space_id = ?",
+                                    (conversation_id, space_id))
+        return cursor.rowcount > 0, [row["id"] for row in rows]
 
 
 async def insert_chat_message(message: Dict[str, Any], space_id: str = DEFAULT_SPACE) -> bool:
@@ -409,7 +488,14 @@ __all__ = [
     "get_conversation_by_id",
     "insert_conversation",
     "update_conversation",
+    "update_conversation_title_if_current",
+    "get_conversation_settings",
+    "set_conversation_expert",
+    "list_chat_expert_templates",
+    "save_chat_expert_template",
+    "delete_chat_expert_template",
     "delete_conversation",
+    "delete_conversation_with_attachments",
     "insert_chat_message",
     "update_chat_message",
     "delete_chat_messages_after",

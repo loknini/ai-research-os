@@ -2,6 +2,27 @@
 @tailwind components;
 @tailwind utilities;
 
+.chat-markdown .katex-display {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-block: 0.25rem;
+}
+
+.chat-markdown .katex { font-size: 1.05em; }
+
+/* Chat uses the available pane width, with proportional gutters and a small-screen floor. */
+.chat-fluid-container {
+  width: 100%;
+  padding-inline: max(12px, 3%);
+}
+
+/* Radix's measurement table otherwise expands to the messages' intrinsic width. */
+.chat-message-scroll [data-radix-scroll-area-viewport] > div {
+  display: block !important;
+  width: 100%;
+}
+
 /* 自定义工具类 */
 .line-clamp-3 {
   display: -webkit-box;

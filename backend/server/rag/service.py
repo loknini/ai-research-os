@@ -512,7 +512,8 @@ async def ensure_web_source(space_id: str) -> Dict[str, Any]:
 async def _embed_texts(texts: List[str], model: Optional[str] = None,
                      on_batch: Optional[Any] = None,
                      *, is_query: bool = False,
-                     spec: Optional[Dict[str, Any]] = None) -> Optional[List[List[float]]]:
+                     spec: Optional[Dict[str, Any]] = None,
+                     embedding_diagnostics: Optional[Dict[str, Any]] = None) -> Optional[List[List[float]]]:
     """批量嵌入；失败返回 None（调用方降级为关键词检索）。
 
     一个调用固定使用同一 provider/model/revision；失败直接返回 None，由调用方
@@ -538,14 +539,15 @@ async def _embed_texts(texts: List[str], model: Optional[str] = None,
     total = len(texts)
     for i in range(0, total, _batch):
         if legacy_dispatch:
-            vecs = llm_client.embed_with_fallback(texts[i:i + _batch], model=model)
+            vecs = await asyncio.to_thread(llm_client.embed_with_fallback, texts[i:i + _batch], model=model)
         else:
-            vecs = llm_client.embed_exact(
+            extra = {"diagnostics": embedding_diagnostics} if embedding_diagnostics is not None else {}
+            vecs = await asyncio.to_thread(llm_client.embed_exact,
                 texts[i:i + _batch], provider=spec["provider"],
                 model=model or spec["model"],
                 revision=spec.get("load_revision", spec.get("revision", "")),
                 is_query=is_query,
-                query_instruction=spec.get("query_instruction", ""))
+                query_instruction=spec.get("query_instruction", ""), **extra)
         if vecs is None:
             return None
         out.extend(vecs)
@@ -1614,7 +1616,11 @@ async def retrieve(space_id: str, question: str, top_k: int = 5,
             diagnostics["reason"] = "当前嵌入配置与索引不匹配，使用关键词检索；需重新索引"
     with _retrieval_timer(timings, "queryEmbeddingMs"):
         if compatible:
-            vectors = await _embed_texts([question], is_query=True, spec=current)
+            embedding_diagnostics: Dict[str, Any] = {}
+            vectors = await _embed_texts([question], is_query=True, spec=current,
+                                        embedding_diagnostics=embedding_diagnostics)
+            if embedding_diagnostics:
+                diagnostics["queryEmbeddingDetails"] = embedding_diagnostics
             if vectors and len(vectors[0]) == int(profile.get("dims") or 0):
                 q_emb = vectors[0]
             else:

@@ -11,6 +11,8 @@ from . import v0003_rag_incremental
 from . import v0004_rag_provenance
 from . import v0005_rag_index_io
 from . import v0006_rag_faiss
+from . import v0007_chat_experts
+from . import v0008_chat_attachments
 from ..schema import validate_schema
 
 
@@ -75,6 +77,20 @@ def build_migrations(
             checksum=v0006_rag_faiss.CHECKSUM,
             upgrade=v0006_rag_faiss.upgrade,
             validate=v0006_rag_faiss.validate,
+        ),
+        Migration(
+            version=v0007_chat_experts.VERSION,
+            name=v0007_chat_experts.NAME,
+            checksum=v0007_chat_experts.CHECKSUM,
+            upgrade=v0007_chat_experts.upgrade,
+            validate=v0007_chat_experts.validate,
+        ),
+        Migration(
+            version=v0008_chat_attachments.VERSION,
+            name=v0008_chat_attachments.NAME,
+            checksum=v0008_chat_attachments.CHECKSUM,
+            upgrade=v0008_chat_attachments.upgrade,
+            validate=v0008_chat_attachments.validate,
         ),
     )
 

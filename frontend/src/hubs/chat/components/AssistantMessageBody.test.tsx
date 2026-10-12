@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { AssistantMessageBody } from './AssistantMessageBody'
 
 describe('AssistantMessageBody tool trace isolation', () => {
-  it('renders full retrieval details with no citation cards', () => {
+  it('keeps retrieval details hidden until requested', () => {
     const html = renderToStaticMarkup(
       <AssistantMessageBody content="answer without citations" retrieval={{
         question: 'apple', topK: 5, mode: 'keyword', elapsedMs: 12,
@@ -15,8 +15,10 @@ describe('AssistantMessageBody tool trace isolation', () => {
         }],
       }} />
     )
-    expect(html).toContain('本次检索详情')
-    expect(html).toContain('apple evidence')
+    expect(html).toContain('查看检索详情')
+    expect(html).toContain('aria-expanded="false"')
+    expect(html).not.toContain('本次检索详情')
+    expect(html).not.toContain('apple evidence')
     expect(html).not.toContain('引用来源（')
   })
 

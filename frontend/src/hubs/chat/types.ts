@@ -35,6 +35,9 @@ interface ChatContentPart {
 }
 
 // 消息类型
+export interface ChatSkill { name: string; title: string }
+export interface ChatAttachment { id: string; fileName: string; fileSize: number; pageCount: number; charCount: number; fileType: 'pdf' }
+
 interface Message {
   id: string
   role: 'user' | 'assistant' | 'system'
@@ -62,6 +65,8 @@ interface RagSource {
   pageEnd: number
   snippet: string
   docId?: string
+  attachmentId?: string
+  conversationId?: string
   provenance?: import('@/types/rag').RagProvenance | null
   score: number
   url?: string | null
@@ -85,6 +90,30 @@ interface ChatContextInfo {
 }
 
 // 会话类型
+export interface ExpertConfig {
+  name: string
+  domain: string
+  instructions: string
+  language: 'auto' | 'zh' | 'en'
+  style: 'balanced' | 'concise' | 'detailed' | 'socratic'
+  toolNames: string[] | null
+}
+
+export interface ExpertSnapshot {
+  version: number
+  templateId: string | null
+  templateUpdatedAt: number | null
+  savedAt: number
+  config: ExpertConfig
+}
+
+export interface ExpertTemplate {
+  id: string
+  config: ExpertConfig
+  builtin: boolean
+  updatedAt: number
+}
+
 interface Conversation {
   id: string
   title: string
