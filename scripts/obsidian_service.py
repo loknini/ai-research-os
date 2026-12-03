@@ -18,13 +18,12 @@ from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple
 from dataclasses import dataclass, asdict
 
-# 数据库路径（与后端 config.DB_PATH 一致；尊重 DATA_DIR 覆盖）。
-_DATA_DIR = os.environ.get("DATA_DIR")
-DB_PATH = (
-    os.path.join(_DATA_DIR, "ai_research_os.db")
-    if _DATA_DIR
-    else os.path.join(os.path.dirname(__file__), "..", "data", "ai_research_os.db")
-)
+if __package__:
+    from .storage_paths import resolve_data_dir, resolve_db_path
+else:
+    from storage_paths import resolve_data_dir, resolve_db_path
+
+DB_PATH = resolve_db_path(os.getenv("DB_PATH"), resolve_data_dir(os.getenv("DATA_DIR")))
 
 # 当前空间（由后端 router 经环境变量注入；缺省走默认空间，保持向后兼容）。
 DEFAULT_SPACE = "__default__"

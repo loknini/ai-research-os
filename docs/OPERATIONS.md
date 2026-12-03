@@ -107,8 +107,8 @@ cd .. && python -m uvicorn backend.server.main:app --host 0.0.0.0 --port 8000 --
 | `CONTEXT_TOKEN_LIMIT` | `512000` | 读取模型配置失败时的回退值。Chat 在模块初始化时按配置模型的 contextWindow 设置预算 |
 | `AGENT_CONTEXT_TOKEN_LIMIT` | `24000` | Agent 角色内上下文阈值（实现位于 `backend/server/agents/service.py`） |
 | `AGENT_CONTEXT_KEEP_LAST` | `6` | Agent 保留末尾消息数 |
-| `DB_PATH` | 无 | 直接指定 DB 文件，优先级高于 `DATA_DIR` |
-| `DATA_DIR` | `<项目根>/data` | 数据目录，脚本与文件归档均以此为根 |
+| `DB_PATH` | 无 | 直接指定 DB 文件，优先级高于 `DATA_DIR`。相对路径以项目根为起点 |
+| `DATA_DIR` | `<项目根>/data` | 数据目录。相对路径以项目根为起点，SwanLab 首次保存配置或缓存时在此创建 `.swanlab/` |
 | `APP_HOST` | `0.0.0.0` | 供启动时生成管理接口的安全提示；设置 uvicorn 实际监听地址使用 `--host` |
 | `APP_PORT` | `8000` | 实例登记的备用端口值；设置实际监听端口使用 `--port` |
 | `ADMIN_TOKEN` | `""` | 远程系统管理令牌；本机免令牌，远程设置/备份/SwanLab/Skills 必须提供 |

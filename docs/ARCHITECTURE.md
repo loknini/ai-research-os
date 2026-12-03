@@ -84,7 +84,7 @@ embedding profile 下以 `chunk_hash` 复用向量缓存，无变化重扫不会
 | LLM | `llm.py` | 总结降级 `fallback`，Chat/Agent 报错帧 |
 | arXiv | `fetch_arxiv` | 抓取失败不影响已有数据 |
 | Crossref / SimpleTex | 引用、公式集成 | 引用检索或公式识别依赖相应服务 |
-| SwanLab | 实验路由子进程 | 当前受模块导入错误影响，见[技术债清单](./TECH-DEBT.md#swanlab-脚本入口) |
+| SwanLab | 实验路由子进程 | 本地配置与缓存共用 `DATA_DIR`，远程操作按需加载 SwanLab SDK。[集成限制](./TECH-DEBT.md#swanlab-远程同步) |
 
 ## 6. 研发/团队
 

@@ -10,7 +10,6 @@ import json
 import asyncio
 import urllib.request
 import urllib.parse
-import os
 from datetime import datetime, timedelta
 from xml.etree import ElementTree as ET
 from pathlib import Path
@@ -27,7 +26,6 @@ from scripts.database import DEFAULT_SPACE
 
 # Constants
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
-DEFAULT_DATA_DIR = Path(__file__).parent.parent / "data"
 MAX_RESULTS = 50
 
 
@@ -245,7 +243,7 @@ async def main():
     command = sys.argv[1]
 
     # Get data directory from environment or use default
-    data_dir = Path(os.environ.get('DATA_DIR', DEFAULT_DATA_DIR))
+    data_dir = database.DATA_DIR
 
     if command == "fetch":
         search_query = "cat:cs.CV"

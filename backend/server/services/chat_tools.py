@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from .. import tool_registry
+from .. import skills_bridge, tool_registry
 
 
 CHAT_TOOL_NAMES = frozenset({
@@ -17,7 +17,7 @@ def get_chat_tools() -> list[dict[str, Any]]:
     tools = []
     for tool in tool_registry.get_tools():
         name = tool["function"]["name"]
-        if name not in CHAT_TOOL_NAMES:
+        if name not in CHAT_TOOL_NAMES and not skills_bridge.is_external_skill(name):
             continue
         spec = tool_registry.get_spec(name)
         if spec is None or spec.policy != tool_registry.POLICY_DANGEROUS:

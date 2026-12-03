@@ -103,17 +103,16 @@ while getopts ":d:sbp:f:w:rh" opt; do
 done
 
 # ---- 数据目录解析（优先级: -d > .airos-data-dir 文件 > 已有 $DATA_DIR 环境变量 > 默认）----
-if [ -n "$DATA_DIR_ARG" ]; then
-  RESOLVED_DATA_DIR="$DATA_DIR_ARG"
-elif [ -f "$PROJECT_DIR/.airos-data-dir" ]; then
+RESOLVED_DATA_DIR="$DATA_DIR_ARG"
+if [ -z "$RESOLVED_DATA_DIR" ] && [ -f "$PROJECT_DIR/.airos-data-dir" ]; then
   # 读取首行作为路径；剔除 Windows 换行符 \r 与首尾空白
   RESOLVED_DATA_DIR="$(head -n 1 "$PROJECT_DIR/.airos-data-dir" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-elif [ -n "${DATA_DIR:-}" ]; then
-  RESOLVED_DATA_DIR="$DATA_DIR"
-else
-  RESOLVED_DATA_DIR="$PROJECT_DIR/data"
 fi
-export DATA_DIR="$RESOLVED_DATA_DIR"
+RESOLVED_DATA_DIR="${RESOLVED_DATA_DIR:-${DATA_DIR:-data}}"
+case "$RESOLVED_DATA_DIR" in
+  /*) export DATA_DIR="$RESOLVED_DATA_DIR" ;;
+  *)  export DATA_DIR="$PROJECT_DIR/$RESOLVED_DATA_DIR" ;;
+esac
 
 # 唯一正式日志根目录；相对 LOG_DIR 始终相对项目根解析。
 LOG_ROOT="${LOG_DIR:-$PROJECT_DIR/logs}"

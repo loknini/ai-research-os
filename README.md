@@ -31,6 +31,8 @@ AI-Research-OS 把论文管理、任务追踪、知识沉淀、实验管理与 A
 | **运行历史** | 后台 Agent 运行 | 进度、审批决策、消息回放 |
 | **设置** | 全局配置与数据管理 | LLM 连接、集成服务、**RAG 索引源管理**、数据备份迁移、Skill 管理 |
 
+已有 Codex 或 WorkBuddy 技能时，可在「设置 → 扩展能力 → 技能管理」按来源启用，然后在聊天框输入 `/` 选择。工作台从后端运行用户的安装目录读取技能指引及参考文本。[支持的目录与调用方式](./docs/AGENT-LLM.md#51-安装与移植)
+
 ### 工具（Cmd+K 命令面板，不占一级导航）
 
 | 工具 | 说明 |
@@ -398,7 +400,7 @@ ai-research-os/
 │   │   ├── cron_scheduler.py # 自研零依赖 Cron 调度器（原子领取 + 统一执行/历史入口）
 │   │   └── routers/          # 各 Hub 路由（tasks/papers/.../agent/chat/rag/cron）
 │   ├── resources/agents/      # Agent 角色、角色模板与内置团队 JSON
-│   ├── skills/               # Agent Skills（零依赖 SKILL.md 约定）
+│   ├── skills/               # Agent Skills 标准技能包，可附工作台工具绑定
 │   ├── requirements.txt       # 后端 Python 依赖（不含 openai）
 │   └── .env.example          # LLM / DB / CORS / Agent / web_search 配置示例
 ├── scripts/                   # Python 后端业务与运维脚本
@@ -441,7 +443,7 @@ ai-research-os/
 | `LLM_MAX_TOKENS` | `4000` | 最大生成 token |
 | `LLM_TIMEOUT` | `120` | 请求超时（秒） |
 | `DB_PATH` | `<DATA_DIR>/ai_research_os.db` | SQLite 路径 |
-| `DATA_DIR` | `<项目根>/data` | 数据目录 |
+| `DATA_DIR` | `<项目根>/data` | 数据目录。相对路径以项目根为起点 |
 | Uvicorn `--host` / `--port` | 手动运行默认 `127.0.0.1` / `8000` | 实际监听地址与端口由启动命令指定 |
 | `ADMIN_TOKEN` | `（空）` | 远程系统管理令牌；为空时只允许本机管理设置、备份、SwanLab 与 Skills |
 | `CORS_ORIGINS` | `*` | 允许的前端来源（逗号分隔，生产建议收敛） |
@@ -473,7 +475,7 @@ ai-research-os/
 - **LLM 可配置化**：不依赖 `openai` SDK，改用 `backend/server/llm.py` 中基于 `urllib` 的客户端，可对接任意 OpenAI 兼容端点；RAG 可单独配置 API 或本地嵌入模型。连接状态见 `/api/llm/status`。
 - **数据库路径**：默认 `data/ai_research_os.db`，可通过 `DB_PATH` / `DATA_DIR` 覆盖；数据库以 WAL 模式打开，支持多 worker 并发。
 - **前端端口**：`frontend/vite.config.ts` 中 `server.port`（默认 5173），其 `server.proxy['/api']` 转发到 `VITE_API_TARGET`（默认 `http://localhost:8000`；`start.bat` 会根据 `-ApiPort` 自动设置）。
-- **SwanLab**：在设置中配置 API Key。当前脚本模块的包导入影响同步入口，详见[技术债清单](./docs/TECH-DEBT.md)。
+- **SwanLab**：设置页保存 API Key 时会创建 `<DATA_DIR>/.swanlab/config.json`。拉取实验后，缓存保存在同目录的 `cache.json`。远程同步需要可选的 `swanlab` SDK。
 - **Cron 定时任务**：通过 `/api/cron/jobs` 管理（或前端「定时任务」工具页），配置与执行历史存入数据库（`cron_jobs` / `cron_run_history` 表）。
 
 ---
@@ -581,7 +583,7 @@ python -m pytest -m core
 | RAG 索引失败 / 回答无引用 | LLM 不支持 `/v1/embeddings` 或索引未建 | 确认在设置页「RAG 文档检索」录入并触发索引；确认 `rag_enabled=true` 且勾选了来源；不支持 embedding 时后端会自动降级关键词检索 |
 | Agent 卡在「等待审批」 | 审批模式为 manual/strict 或工具被 `AGENT_REQUIRE_APPROVAL_TOOLS` 强制 | 在前端审批卡片 / 运行历史「工具审批」tab 处理；或调 `AGENT_APPROVAL_MODE=auto`；超时（默认 300s）自动按拒绝处理 |
 | Cron 任务没触发 | 表达式写错 / 调度器未启动 / 多 worker 抢锁 | 检查表达式（5 字段 cron 或 daily/weekly/hourly 快捷词）；带空间头请求 `GET /api/cron/jobs` 看 enabled 与 next_run；查看执行历史 `/api/cron/jobs/{id}/history` |
-| 实验拉取失败 | 未配置 SwanLab Key，或 SwanLab 集成脚本导入失败 | 检查设置页的集成凭据与后端错误日志。已知脚本限制见[技术债清单](./docs/TECH-DEBT.md)。 |
+| 实验拉取失败 | 凭据无效、缺少可选 SwanLab SDK，或远程 API 不可达 | 检查设置页的连接测试，确认后端 Python 环境已安装 `swanlab`。私有化端点见[集成限制](./docs/TECH-DEBT.md#swanlab-远程同步)。 |
 | 前端依赖装不上 | Node 版本过低 | 使用与 CI 一致的 Node 22 并运行 `npm --prefix frontend ci` |
 | 数据库偶尔写入失败（busy） | 多进程/多设备并发写 | 检查是否有额外部署或同步设备同时写入同一数据库，并缩短长写事务 |
 
@@ -594,7 +596,7 @@ python -m pytest -m core
 - **ARCHITECTURE.md** — 系统定位、进程模型、分层、请求生命周期、关键架构决策
 - **DATA-MODEL.md** — SQLite 数据模型、space-key 隔离、业务表（数量以 `docs/_meta.json` 为准）、更新语义
 - **API.md** — 全部 `/api/*` 路由、SSE 帧格式、curl 速查
-- **AGENT-LLM.md** — LLM 客户端、Chat ReAct 循环、角色化 Agent 管线、Skills 约定
+- **[AGENT-LLM.md](./docs/AGENT-LLM.md#5-agent-skills)** — LLM 客户端、Chat ReAct 循环、角色化 Agent 管线、技能包格式与安装
 - **FRONTEND.md** — 前端技术栈、路由、状态管理、设计系统
 - **OPERATIONS.md** — 启动、配置、多人内网、备份、故障排查、验收脚本
 - **TECH-DEBT.md** — 已知技术债与重复实现清单

@@ -18,14 +18,16 @@ import os
 import shutil
 import sys
 from datetime import datetime
-from pathlib import Path
 
 import aiosqlite
 
-# --- 解析真实库路径（与 config.py 保持一致）---
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = Path(os.environ.get("DATA_DIR") or (PROJECT_ROOT / "data"))
-DB_PATH = Path(os.environ.get("DB_PATH") or (DATA_DIR / "ai_research_os.db"))
+if __package__:
+    from .storage_paths import resolve_data_dir, resolve_db_path
+else:
+    from storage_paths import resolve_data_dir, resolve_db_path
+
+DATA_DIR = resolve_data_dir(os.getenv("DATA_DIR"))
+DB_PATH = resolve_db_path(os.getenv("DB_PATH"), DATA_DIR)
 
 CORRUPT_SIGNATURE = 'data: {"type'
 

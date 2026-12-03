@@ -4,14 +4,13 @@ SwanLab API 接口 - 用于前端调用
 提供从 SwanLab 拉取实验数据的接口
 """
 
-import sys
 import json
-from swanlab_integration import (
-    SwanLabIntegration,
-    save_config,
-    load_config,
-    get_full_config
-)
+import sys
+
+if __package__:
+    from .swanlab_integration import SwanLabIntegration, get_full_config, load_config, save_config
+else:  # Also support python scripts/swanlab_api.py.
+    from swanlab_integration import SwanLabIntegration, get_full_config, load_config, save_config
 
 
 def main():

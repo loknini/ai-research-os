@@ -11,9 +11,10 @@ from typing import Any, Awaitable, Callable, Optional
 
 import aiosqlite
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-DATA_DIR = Path(os.environ.get("DATA_DIR", PROJECT_ROOT / "data"))
-DB_PATH = Path(os.environ.get("DB_PATH", DATA_DIR / "ai_research_os.db"))
+from scripts.storage_paths import PROJECT_ROOT, resolve_data_dir, resolve_db_path
+
+DATA_DIR = resolve_data_dir(os.getenv("DATA_DIR"))
+DB_PATH = resolve_db_path(os.getenv("DB_PATH"), DATA_DIR)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
 DEFAULT_SPACE = "__default__"

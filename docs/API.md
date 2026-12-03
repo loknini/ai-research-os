@@ -182,9 +182,9 @@ DAG 运行还会发送 `node_queued` / `node_start` / `node_complete` / `node_fa
 | DELETE | `/api/chat/conversations/{id}/attachments/{attachment_id}` | 移除未被消息引用的上传附件；已引用返回 409，随会话删除统一清理 |
 | GET | `/api/chat/commands` | 当前已启用且 Chat 可手动调用的技能；可选 `conversationId` 按会话专家工具子集过滤，同空间会话可读，其他空间或不存在的会话返回 404，无需管理员权限 |
 
-请求可包含 `skill: {"name":"web_search"}` 或 `skill: {"name":"arxiv_reader"}`，查询内容使用最新用户消息的正文。后端映射关键词、网页链接、arXiv ID/链接为技能参数；结构化选择与手动 `/skill` 共用权限校验，并跳过本轮自动 RAG。空查询返回 400。用户消息的 `metadata.skill` 用于保存标签，历史技能不会自动进入下一轮请求。
+请求可包含 `skill: {"name":"web-search"}` 或 `skill: {"name":"arxiv-reader"}`，也接受原工具 ID `web_search`、`arxiv_reader`。后端从最新用户消息提取关键词、网页链接或 arXiv ID/链接。结构化选择和手动 `/skill` 都按同一工具 ID 检查会话权限，本轮跳过自动 RAG。空查询返回 400。用户消息的 `metadata.skill` 保存所选技能，用于编辑重答和重新生成。
 
-空间键通过 `get_space_id` 解析。命令列表只提供 `name/command/title/description/argumentHint/example/template`，不返回技能路径或执行配置。命令目录和执行范围共用过滤逻辑，技能启停在下一次读取时生效。
+空间键通过 `get_space_id` 解析。命令列表提供 `name/command/title/description/argumentHint/example/template`。外部技能的命令使用来源限定的唯一工具 ID，例如 `/skill workbuddy-arxiv-reader`，支持直接跟上自然语言任务。技能指引和参考文件以工具消息返回，模型可继续使用当前会话允许的工具。命令列表不暴露宿主路径或执行配置。
 
 请求可包含 `attachment_ids: ["uuid", ...]`（最多 20），必须同时有 `conversationId`。每个 ID 校验当前空间与会话归属，不匹配返回 404。前端仅从当前消息分支的用户消息 `metadata.attachments` 收集 ID；图片继续使用 `image_url`。有 PDF 的请求以会话附件为证据范围，跳过全局 RAG；解析和有界关键词检索不触发全库索引或嵌入，短文完整提供，长文按问题与最近对话选片段。返回引用增加 `attachmentId/conversationId`，页码和坐标沿用 `provenance`。
 
@@ -350,16 +350,18 @@ LLM 有效配置优先读取 `global_config`。其他 Worker 在 5 秒缓存过�
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/skills` | 列出全部技能（含已禁用），带 `type`/`enabled`/`hasScript`/`path`（全局） |
-| POST | `/api/skills/reload` | 重扫技能目录，返回生效数量（全局） |
-| POST | `/api/skills/{name}/enabled` | 启停（改写 SKILL.md，**全局生效**） |
-| POST | `/api/skills/{name}/run` | 直接调用技能（按 `X-Space-Key` 空间） |
+| GET | `/api/skills` | 列出本机发现的技能（含已禁用）。`skillName` 是原包名，`name` 是唯一工具 ID。另含 `source`（project、agents、codex、workbuddy、codebuddy）、`description`、`type`、`enabled`、`hasScript`、`path` |
+| POST | `/api/skills/reload` | 重扫本机技能目录，通知其他 worker 刷新，返回已启用数量 |
+| POST | `/api/skills/{name}/enabled` | 以包名或工具 ID 切换全局启停状态，配置保存于本机数据目录 |
+| POST | `/api/skills/{name}/run` | 以包名或工具 ID 调用已启用的技能，按 `X-Space-Key` 传递当前空间 |
+
+管理客户端应使用列表返回的唯一 `name` 进行启停和调用，同名技能可分别启用。外部技能的运行请求示例为 `{"params":{}}`（读取正文）和 `{"params":{"reference":"references/guide.md"}}`（读取参考文件）。外部包的源文件及原宿主的开关保持只读。
 
 ---
 
 ## 15. SwanLab `swanlab.py` — prefix `/api/swanlab` · 受保护的全局管理接口
 
-这些路由通过子进程执行 `scripts.swanlab_api`。当前脚本会在模块导入时报错，影响状态、缓存和远程操作。复现方式见[技术债清单](./TECH-DEBT.md#swanlab-脚本入口)。
+这些路由通过子进程执行 `scripts.swanlab_api`。未配置时，状态接口返回 `connection: "not_configured"`。读取本地配置或缓存不会创建 `.swanlab` 目录。远程操作需要有效凭据及可选的 `swanlab` SDK。[集成限制](./TECH-DEBT.md#swanlab-远程同步)
 
 | 方法 | 路径 | 说明 |
 |---|---|---|

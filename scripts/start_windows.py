@@ -19,6 +19,7 @@ from backend.server.core.log_maintenance import (
     LogLayout, _windows_process_started_at, cleanup_stale_state_files, prepare_layout,
 )
 from scripts.process_utils import pid_is_running
+from scripts.storage_paths import resolve_data_dir
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONTEND = ROOT / "frontend"
@@ -66,7 +67,7 @@ def data_directory(value: str | None) -> Path:
     if not value and setting.is_file():
         with setting.open(encoding="utf-8-sig") as handle:
             value = handle.readline().strip()
-    return (ROOT / (value or os.getenv("DATA_DIR") or "data")).resolve()
+    return resolve_data_dir(value or os.getenv("DATA_DIR"))
 
 
 def sync_backend_dependencies() -> None:

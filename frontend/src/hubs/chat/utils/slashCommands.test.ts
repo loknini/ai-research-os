@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { matchingCommands, slashQuery } from './slashCommands'
 import type { ChatCommand } from '../services/commandApi'
 
-const web: ChatCommand = { name: 'web_search', title: '联网搜索', command: '/skill web_search',
-  description: '搜索网络', argumentHint: '填写 query', example: 'example', template: '/skill web_search {"query":""}' }
-const arxiv: ChatCommand = { ...web, name: 'arxiv_reader', title: '论文检索', command: '/skill arxiv_reader' }
+const web: ChatCommand = { name: 'web_search', title: '联网搜索', command: '/skill web-search',
+  description: '搜索网络', argumentHint: '填写 query', example: '/skill web-search PCA', template: '/skill web-search {"query":""}' }
+const arxiv: ChatCommand = { ...web, name: 'arxiv_reader', title: '论文检索', command: '/skill arxiv-reader' }
 
 describe('slash command drafts', () => {
   it.each([['/', ''], ['/skill', ''], ['/skill ', ''], ['/skill web', 'web'], ['/WEB', 'web'], ['/联网', '联网']])(
@@ -14,6 +14,8 @@ describe('slash command drafts', () => {
   it('filters by command name or Chinese label', () => {
     expect(matchingCommands([web, arxiv], '联网')).toEqual([web])
     expect(matchingCommands([web, arxiv], 'arxiv')).toEqual([arxiv])
+    expect(matchingCommands([web, arxiv], slashQuery('/skill arxiv-r')!)).toEqual([arxiv])
+    expect(matchingCommands([web, arxiv], slashQuery('/skill arxiv_r')!)).toEqual([arxiv])
     expect(matchingCommands([web, arxiv], 'missing')).toEqual([])
   })
 })

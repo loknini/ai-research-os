@@ -96,7 +96,8 @@ export function useSlashCommands<T extends InputElement>({ input, setInput, inpu
     selectedSkill: selection,
     removeSkill: () => { setSelection(null); inputRef.current?.focus() },
     placeholder: selection?.name === 'arxiv_reader' ? '输入论文关键词、标题、arXiv ID 或链接…'
-      : selection ? '输入搜索问题或网页链接…' : undefined,
+      : selection?.name === 'web_search' ? '输入搜索问题或网页链接…'
+        : selection ? '输入要用此技能完成的任务…' : undefined,
     onFocus: () => { setFocused(true); setDismissedInput(null) },
     onBlur: () => setFocused(false),
     inputAttributes: {

@@ -16,7 +16,7 @@
 | Schema 版本 | `schema_migrations` 为事实源，`PRAGMA user_version` 同步镜像；当前版本 `v8` |
 | 空间迁移 | `SPACE_TABLES` 统一补列/建索引；`cron_run_history` DDL 原生含 `space_id` |
 | 时间戳 | 毫秒级 Unix 时间戳 `int(time.time() * 1000)`；例外：`obsidian_vaults` 的 DDL 默认值是秒级 |
-| 文件产物 | `data/papers/<space_id>/pdfs/`、`data/memory/<space_id>.md`、`data/.swanlab/config.json`（全局） |
+| 文件产物 | `DATA_DIR` 下的 `papers/<space_id>/pdfs/`、`memory/<space_id>.md` 以及首次写入时创建的全局 SwanLab 目录 `.swanlab/`（`config.json` 和 `cache.json`） |
 
 v8 新增 `chat_attachments`：`id/space_id/conversation_id/file_name/file_size/page_count/char_count/created_at`，外键随会话删除。PDF 与抽取缓存位于 `data/chat-attachments/<空间与会话的哈希>/<附件 UUID>.pdf/.json`；缓存保存片段正文、页码和 provenance，不写入全局 `rag_documents/rag_chunks`。用户消息 `metadata.attachments` 保存附件描述与 ID，追问只沿当前分支继承；附件引用使用 `attachmentId/conversationId` 打开原文。
 

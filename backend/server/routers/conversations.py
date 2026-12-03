@@ -100,7 +100,7 @@ async def configure_conversation_expert(conversation_id: str, req: ExpertSelecti
         template = next((item for item in await _expert_templates(space_id) if item["id"] == req.templateId), None)
         if template is None:
             return JSONResponse(status_code=404, content={"success": False, "message": "专家模板不存在"})
-    config = req.config or ExpertConfig.model_validate(template["config"] if template else {})
+    config = req.config or ExpertConfig.from_snapshot(template["config"] if template else {})
     snapshot = expert_snapshot(config, template)
     if not await db.database.set_conversation_expert(conversation_id, snapshot, space_id=space_id):
         return JSONResponse(status_code=404, content={"success": False, "message": "会话不存在"})

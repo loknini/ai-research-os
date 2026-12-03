@@ -227,7 +227,8 @@ def test_manual_search_skill_skips_rag_and_summarizes_results(name, input_kind, 
     monkeypatch.setattr(chat.llm_client, "stream_llm", stream)
     monkeypatch.setattr(chat, "contextual_query", unexpected)
     monkeypatch.setattr(chat.rag_service, "retrieve_details", unexpected)
-    command = 'PCA' if input_kind == 'selected' else f'/skill {name} {{"query":"PCA"}}'
+    command_name = name.replace('_', '-') if input_kind == 'message' else name
+    command = 'PCA' if input_kind == 'selected' else f'/skill {command_name} {{"query":"PCA"}}'
     payload = {"rag_enabled": True, "rag_source_ids": ["source-a"]}
     if input_kind == 'selected':
         payload['skill'] = {'name': name}

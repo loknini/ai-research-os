@@ -13,14 +13,16 @@ pytestmark = [pytest.mark.fast, pytest.mark.core]
     ("arxiv_reader", "1706.03762v2", {"arxiv_id": "1706.03762v2"}),
     ("arxiv_reader", "https://arxiv.org/abs/1706.03762", {"arxiv_id": "https://arxiv.org/abs/1706.03762"}),
 ])
-def test_skill_tag_maps_input_and_keeps_body_readable(name, text, params, app_client, monkeypatch):
+@pytest.mark.parametrize('use_package_name', [True, False], ids=['package-name', 'tool-id'])
+def test_skill_tag_maps_input_and_keeps_body_readable(name, text, params, use_package_name, app_client, monkeypatch):
     chat = importlib.import_module('backend.server.routers.chat')
     calls = []
     monkeypatch.setattr(chat, 'execute_tool', lambda name, arguments, **kwargs:
                         calls.append((name, arguments)) or {'success': True, 'results': []})
     monkeypatch.setattr(chat.llm_client, 'stream_llm', lambda *args, **kwargs: iter(['结果']))
     response = app_client.post('/api/chat/completions', headers={'X-Space-Key': 'tag-test'}, json={
-        'messages': [{'role': 'user', 'content': text}], 'skill': {'name': name}, 'rag_enabled': True,
+        'messages': [{'role': 'user', 'content': text}],
+        'skill': {'name': name.replace('_', '-') if use_package_name else name}, 'rag_enabled': True,
     })
     assert response.status_code == 200
     assert calls == [(name, params)]

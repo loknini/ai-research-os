@@ -1,7 +1,6 @@
 """技能管理 API。
 
-向管理界面暴露由 ``SkillBridge`` 从 ``backend/skills/<name>/SKILL.md`` 构建的技能
-注册表，包括列表、运行时重新扫描、启停和直接调用端点。
+向管理界面提供项目与后端用户已安装的技能，包括目录扫描、启停和测试调用。
 
 技能目录是固定的全局配置，因此列表与重新扫描端点不要求 ``space_id``；执行技能时
 仍使用当前空间，使其写操作与聊天路径保持一致的隔离语义。
@@ -49,7 +48,7 @@ async def reload() -> Dict[str, Any]:
 
 @router.post("/{name}/enabled")
 async def set_enabled(name: str, req: SkillEnabledRequest) -> Any:
-    """启用 / 禁用某技能（改写其 SKILL.md 的 enabled 字段并刷新注册表）。"""
+    """按技能名或本地工具 ID 更新当前部署的启停状态。"""
     ok = set_skill_enabled(name, req.enabled)
     if not ok:
         return JSONResponse(

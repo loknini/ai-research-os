@@ -4,8 +4,8 @@ from __future__ import annotations
 import time
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-from .chat_tools import CHAT_TOOL_NAMES
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+from .chat_tools import CHAT_TOOL_NAMES, get_chat_tools
 
 
 class ExpertConfig(BaseModel):
@@ -15,16 +15,26 @@ class ExpertConfig(BaseModel):
     instructions: str = Field(default="", max_length=8000)
     language: Literal["auto", "zh", "en"] = "auto"
     style: Literal["balanced", "concise", "detailed", "socratic"] = "balanced"
-    toolNames: list[str] | None = Field(default=None, max_length=6)
+    toolNames: list[str] | None = None
 
     @field_validator("toolNames")
     @classmethod
-    def valid_tools(cls, names: list[str] | None) -> list[str] | None:
+    def valid_tools(cls, names: list[str] | None, info: ValidationInfo) -> list[str] | None:
         if names is not None:
-            if set(names) - CHAT_TOOL_NAMES:
-                raise ValueError("专家工具只能选择普通 Chat 支持的工具")
+            # Stored selectors can outlive an installation. Actual permissions are
+            # always intersected with the live catalog when serving a conversation.
+            stored = info.context and info.context.get("stored")
+            extra = set(names) - CHAT_TOOL_NAMES
+            if extra and not stored:
+                available = {tool["function"]["name"] for tool in get_chat_tools()}
+                if extra - available:
+                    raise ValueError("专家工具只能选择普通 Chat 支持的工具")
             return sorted(set(names))
         return None
+
+    @classmethod
+    def from_snapshot(cls, config: dict) -> "ExpertConfig":
+        return cls.model_validate(config, context={"stored": True})
 
 
 BUILTIN_TEMPLATES = [

@@ -4,6 +4,7 @@ import { SlidersHorizontal, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import type { ExpertConfig, ExpertSnapshot, ExpertTemplate } from '../types'
 import { deleteExpertTemplate, fetchExpertTemplates, saveConversationExpert, saveExpertTemplate } from '../services/expertApi'
+import { fetchChatCommands } from '../services/commandApi'
 
 const DEFAULT_CONFIG: ExpertConfig = {
   name: '研究助手', domain: '通用科研', instructions: '', language: 'auto', style: 'balanced', toolNames: null,
@@ -35,6 +36,7 @@ export function ExpertSettings(props: Props) {
 function ExpertEditor({ conversationId, snapshot, onSaved, onClose }: Props & { onClose: () => void }) {
   const dialogRef = useRef<HTMLDialogElement>(null)
   const [templates, setTemplates] = useState<ExpertTemplate[]>([])
+  const [skillOptions, setSkillOptions] = useState<string[][] | null>(null)
   const [templateId, setTemplateId] = useState(snapshot?.templateId || '')
   const [config, setConfig] = useState<ExpertConfig>({ ...DEFAULT_CONFIG, ...snapshot?.config })
   const [busy, setBusy] = useState(false)
@@ -43,6 +45,8 @@ function ExpertEditor({ conversationId, snapshot, onSaved, onClose }: Props & { 
   const [notice, setNotice] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
   const selected = templates.find((template) => template.id === templateId)
+  const tools = [...TOOLS, ...(skillOptions ?? [])]
+  const unavailable = skillOptions === null ? [] : (config.toolNames ?? []).filter(id => !tools.some(([name]) => name === id))
 
   useEffect(() => {
     dialogRef.current?.showModal()
@@ -53,7 +57,12 @@ function ExpertEditor({ conversationId, snapshot, onSaved, onClose }: Props & { 
       setTemplateId((id) => items.some((item) => item.id === id) ? id : '')
     }).catch((reason) => { if (active) setError(String(reason.message || reason)) })
       .finally(() => { if (active) setLoading(false) })
-    return () => { active = false }
+    const controller = new AbortController()
+    fetchChatCommands(undefined, controller.signal).then(items => {
+      if (active) setSkillOptions(items.filter(item => !TOOLS.some(([id]) => id === item.name))
+        .map(item => [item.name, item.title]))
+    }).catch(() => { if (active) setError('未能读取本机技能，请重新打开专家设置。') })
+    return () => { active = false; controller.abort() }
   }, [])
 
   function field<K extends keyof ExpertConfig>(key: K, value: ExpertConfig[K]) {
@@ -72,12 +81,16 @@ function ExpertEditor({ conversationId, snapshot, onSaved, onClose }: Props & { 
 
   function saveTemplate(overwrite: boolean) {
     void perform(async () => {
-      const saved = await saveExpertTemplate(config, overwrite ? selected?.id : undefined)
+      const saved = await saveExpertTemplate(selectedConfig(), overwrite ? selected?.id : undefined)
       setTemplates((previous) => [saved, ...previous.filter((template) => template.id !== saved.id)])
       setTemplateId(saved.id)
       setConfirmDelete(false)
       setNotice('模板已保存；点击「应用到本会话」保存会话配置。已有会话保持原配置。')
     })
+  }
+
+  function selectedConfig(): ExpertConfig {
+    return unavailable.length ? { ...config, toolNames: config.toolNames!.filter(id => !unavailable.includes(id)) } : config
   }
 
   return createPortal(<dialog ref={dialogRef} onCancel={onClose}
@@ -86,7 +99,7 @@ function ExpertEditor({ conversationId, snapshot, onSaved, onClose }: Props & { 
     <form onSubmit={(event) => {
       event.preventDefault()
       void perform(async () => {
-        const saved = await saveConversationExpert(conversationId, config, selected?.id)
+        const saved = await saveConversationExpert(conversationId, selectedConfig(), selected?.id)
         onSaved(conversationId, saved)
         onClose()
       })
@@ -123,10 +136,11 @@ function ExpertEditor({ conversationId, snapshot, onSaved, onClose }: Props & { 
         <label className="block text-sm space-y-1">专家指引<textarea className={FIELD_CLASS} rows={5} maxLength={8000} value={config.instructions} placeholder="例如：优先解释数学直觉；引用论文时注明出处；先给结论，再给推导。" onChange={(event) => field('instructions', event.target.value)} /></label>
         <div className="space-y-2 text-sm">
           <p>可用工具</p>
-          <label className="flex items-center gap-2"><input type="checkbox" checked={config.toolNames === null} onChange={(event) => field('toolNames', event.target.checked ? null : TOOLS.map(([name]) => name))} />使用普通 Chat 默认工具</label>
+          <label className="flex items-center gap-2"><input type="checkbox" checked={config.toolNames === null} onChange={(event) => field('toolNames', event.target.checked ? null : tools.map(([name]) => name))} />使用普通 Chat 默认工具</label>
           {config.toolNames !== null && <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-            {TOOLS.map(([name, label]) => <label key={name} className="flex items-center gap-2"><input type="checkbox" checked={config.toolNames!.includes(name)} onChange={(event) => field('toolNames', event.target.checked ? [...config.toolNames!, name] : config.toolNames!.filter((item) => item !== name))} />{label}</label>)}
+            {tools.map(([name, label]) => <label key={name} className="flex items-center gap-2 break-all"><input type="checkbox" checked={config.toolNames!.includes(name)} onChange={(event) => field('toolNames', event.target.checked ? [...config.toolNames!, name] : config.toolNames!.filter((item) => item !== name))} />{label}</label>)}
           </div>}
+          {unavailable.length > 0 && <p className="text-xs text-muted-foreground">以下技能当前不可用，保存后将移除：{unavailable.join('、')}</p>}
           <p className="text-xs text-muted-foreground">知识来源继续在聊天顶部「知识增强 / 来源」选择，并独立保存在本会话。工具受当前技能启停状态约束；代码执行需进入专家团队发起 Agent 任务。</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

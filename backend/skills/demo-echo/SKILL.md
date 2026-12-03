@@ -1,20 +1,10 @@
 ---
-name: demo_echo
-description: 示例技能（工具型）：回显输入文本与当前 space_id，用于验证 SkillBridge 的 subprocess 管线（吃 JSON 参数、读 X_SPACE_KEY 环境变量、吐 JSON 结果）。
-type: tool
-command: ["python", "scripts/echo.py"]
-timeout: 30
-enabled: true
-parameters: {"type":"object","properties":{"text":{"type":"string","description":"要回显的文本"}},"required":["text"]}
+name: demo-echo
+description: 回显测试文本和当前空间标识，用于检查技能脚本的 JSON 输入输出及工作台的空间参数传递。
 ---
-# demo_echo
 
-这是一个**工具型**技能示例，用来端到端验证 SkillBridge 的 subprocess 执行链路。
+# 验证技能脚本调用
 
-当 Agent 调用 `demo_echo` 时，SkillBridge 会：
+在技能目录运行 `python -X utf8 scripts/echo.py`，将 `{"text":"hello"}` 作为 UTF-8 JSON 写入标准输入。
 
-1. 把 `parameters` 以 JSON 形式写入子进程 `scripts/echo.py` 的 stdin；
-2. 通过环境变量 `X_SPACE_KEY` 传入当前空间，使脚本可遵守空间隔离；
-3. 解析子进程 stdout 的 JSON 结果回灌给模型。
-
-该技能不涉及任何业务副作用，可安全用于冒烟测试。
+确认标准输出中的 `success` 为 `true`，`echo` 与输入文本一致。工作台会传入环境变量 `X_SPACE_KEY`，脚本将其原样放在 `space` 字段。独立运行且未设置该变量时，`space` 为 `__default__`。

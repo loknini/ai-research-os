@@ -1,49 +1,35 @@
-"""SkillBridge — 让后端 ChatAgent / 多 Agent 工作流能"调用"技能（skill）的通用适配层。
+"""Load Agent Skills bundles and adapt explicitly configured local tools to function calls.
 
-设计目标
---------
-对齐市场主流 coding agent（Claude Code / OpenAI Codex / opencode）遵循的
-**Agent Skills 开放标准**：技能以 ``skills/<name>/SKILL.md`` 目录形式存放，
-``SKILL.md`` 用 frontmatter（name / description）+ markdown 正文描述"怎么做"。
-
-本桥同时支持两类技能（对应市场上"两层模型"的两层）：
-
-1. **指令型（instruction，默认）** —— 只有 ``SKILL.md`` 正文，没有可执行入口。
-   被 Agent 调用时，把正文作为工作指引回灌给模型，模型照着用**既有工具**
-   （fetch_papers / create_task / …）去执行。这是 Claude Code / Codex 的默认形态。
-2. **工具型（tool）** —— 带有 ``scripts/`` 可执行脚本（或 SKILL.md 里声明 ``command``）。
-   被 Agent 调用时，通过 subprocess 执行：参数以 JSON 写入子进程 **stdin**，
-   环境变量 ``X_SPACE_KEY=space_id`` 让脚本遵守空间隔离，stdout 解析为 JSON 回灌模型。
-
-安全与白名单
-------------
-* ``backend/skills/`` 目录下的发现结果即**白名单**：只有存在 ``SKILL.md`` 且
-  ``enabled: true`` 的技能才能被调用；命令来自受信任的 SKILL.md 文件，
-  **模型只提供参数，永远不能指定要执行什么命令**。
-* 永不抛异常：任何失败都返回 ``{"success": False, "error": ...}``。
-* 渐进式披露：目录式发现让技能文件可直接复用 Claude/Codex 生态里现成的
-  ``SKILL.md``（跨工具可移植），而无需自造注册表格式。
-
-加一个技能 = 在 ``backend/skills/<name>/`` 放一个 ``SKILL.md``（+ 可选 ``scripts/``），
-无需改动 Agent 循环代码。
+Each bundle supplies portable instructions in SKILL.md. An optional ai-research-os.json
+binds a local tool ID and subprocess command. Installed pre-migration bundles can still
+supply the original host settings in frontmatter.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import subprocess
 import sys
+import tempfile
+import threading
 import time
-from pathlib import Path
-from typing import Any, Dict, List, Optional
+import unicodedata
+import uuid
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Dict, List, Optional, TextIO
 
-# 技能目录：backend/skills/<name>/SKILL.md（相对本文件的父目录的父目录）
+import yaml
+
+from .core import config
+
 SKILLS_DIR = Path(__file__).resolve().parent.parent / "skills"
-
-# 模块加载时一次性发现（技能目录是静态配置，运行期不变；可用 reload_skills() 刷新）
-_REGISTRY: Dict[str, Dict[str, Any]] = {}
+_MANIFEST = "ai-research-os.json"
+_LEGACY_FIELDS = {"enabled", "type", "command", "parameters", "timeout"}
+_FUNCTION_NAME = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+_REFERENCE_CHARS = 16000
 logger = logging.getLogger(__name__)
 
 
@@ -52,244 +38,355 @@ def _safe_error(value: Any, limit: int = 240) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
-# --------------------------------------------------------------------------- #
-# SKILL.md 解析（零依赖的极简 frontmatter 解析器）
-# --------------------------------------------------------------------------- #
-def _parse_frontmatter(text: str) -> (Dict[str, Any], str):
-    """解析 ``SKILL.md`` 的 YAML frontmatter（极简子集）与正文。
-
-    仅支持本项目需要的字段：标量（name/description/type/enabled/timeout/command）
-    以及单行 JSON 块（parameters）。足以覆盖 Agent Skills 标准的核心约定，
-    且无需引入 PyYAML 等第三方依赖。
-    """
-    if not text.lstrip().startswith("---"):
-        return {}, text
-    lines = text.splitlines()
-    end = None
-    for i in range(1, len(lines)):
-        if lines[i].strip() == "---":
-            end = i
+def _parse_frontmatter(stream: TextIO, *, legacy_fields: bool = True) -> dict:
+    if stream.readline().rstrip() != "---":
+        raise ValueError("missing YAML frontmatter")
+    lines = []
+    for line in stream:
+        if line.rstrip() == "---":
             break
-    if end is None:
-        return {}, text
+        lines.append(line)
+    else:
+        raise ValueError("unclosed YAML frontmatter")
+    source = "".join(lines)
+    # Agent Skills metadata is textual, including names such as "on" and "123".
+    meta = yaml.load(source, Loader=yaml.BaseLoader)
+    if not isinstance(meta, dict):
+        raise ValueError("frontmatter must be a mapping")
+    if legacy_fields and _LEGACY_FIELDS.intersection(meta):
+        # Legacy parameter schemas and switches use native JSON/YAML value types.
+        legacy = yaml.safe_load(source)
+        meta.update({k: legacy[k] for k in _LEGACY_FIELDS if k in legacy})
+    return meta
 
-    fm_lines = lines[1:end]
-    body = "\n".join(lines[end + 1:]).strip()
-    meta: Dict[str, Any] = {}
 
-    i = 0
-    while i < len(fm_lines):
-        line = fm_lines[i]
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            i += 1
+def _standard_name(meta: dict, directory: Path) -> str:
+    name = meta.get("name")
+    if not isinstance(name, str):
+        raise ValueError("name must be a string")
+    name = unicodedata.normalize("NFKC", name)
+    if (not 1 <= len(name) <= 64 or name != unicodedata.normalize("NFKC", directory.name)
+            or name != name.lower() or any(not part.isalnum() for part in name.split("-"))):
+        raise ValueError("name must match its directory and contain lowercase letters, digits or single hyphens")
+    description = meta.get("description")
+    if not isinstance(description, str) or not description.strip() or len(description) > 1024:
+        raise ValueError("description must contain 1–1024 characters")
+    if "compatibility" in meta:
+        compat = meta["compatibility"]
+        if not isinstance(compat, str) or not compat.strip() or len(compat) > 500:
+            raise ValueError("compatibility must contain 1–500 characters")
+    if "metadata" in meta:
+        metadata = meta["metadata"]
+        if not isinstance(metadata, dict) or not all(isinstance(v, str) for v in metadata.values()):
+            raise ValueError("metadata must map strings to strings")
+    for key in ("license", "allowed-tools"):
+        if key in meta and not isinstance(meta[key], str):
+            raise ValueError(f"{key} must be a string")
+    return name
+
+
+def _default_tool_name(skill_name: str, namespace: str = "") -> str:
+    candidate = f"{namespace}-{skill_name}" if namespace else skill_name
+    if _FUNCTION_NAME.fullmatch(candidate):
+        return candidate
+    # Agent Skills accepts Unicode. OpenAI-compatible tool IDs are ASCII-only.
+    digest = hashlib.sha256(skill_name.encode("utf-8")).hexdigest()[:24]
+    return f"{namespace}-_{digest}" if namespace else f"skill-{digest}"
+
+
+def _external_document(skill_md: Path, *, read_body: bool = False) -> tuple[str, str, str]:
+    file = skill_md.resolve(strict=True)
+    if not file.is_relative_to(skill_md.parent.resolve(strict=True)) or not file.is_file():
+        raise ValueError("SKILL.md resolves outside its skill directory or is not a file")
+    with file.open(encoding="utf-8-sig") as handle:
+        meta = _parse_frontmatter(handle, legacy_fields=False)
+        # Hosts may add nested metadata and execution settings. Only the portable
+        # name and description participate in external skill discovery.
+        name = _standard_name({k: meta.get(k) for k in ("name", "description")}, skill_md.parent)
+        return name, meta["description"], handle.read().strip() if read_body else ""
+
+
+def _read_skill(skill_md: Path, namespace: str = "project") -> dict:
+    directory = skill_md.parent
+    if namespace != "project":
+        name, description, _ = _external_document(skill_md)
+        return {
+            "name": _default_tool_name(name, namespace), "skillName": name,
+            "source": "codex" if namespace == "codex_system" else namespace,
+            "description": description, "type": "instruction",
+            "dir": str(directory), "path": str(skill_md), "defaultEnabled": False,
+        }
+    with skill_md.open(encoding="utf-8-sig") as handle:
+        meta = _parse_frontmatter(handle)
+        body = handle.read().strip()
+    manifest = directory / _MANIFEST
+    old_name = meta.get("name")
+    legacy_instruction = (not manifest.exists() and isinstance(old_name, str)
+                          and "_" in old_name and old_name == directory.name.replace("-", "_"))
+    legacy = legacy_instruction or bool(_LEGACY_FIELDS.intersection(meta))
+    name = directory.name if legacy else _standard_name(meta, directory)
+    if manifest.exists():
+        binding = json.loads(manifest.read_text(encoding="utf-8-sig"))
+    elif legacy:
+        binding = {"toolName": meta.get("name", name)}
+        if meta.get("type") == "tool":
+            command = meta.get("command")
+            if isinstance(command, str):
+                command = command.split()
+            if not command:
+                default = directory / "scripts" / (directory.name + ".py")
+                command = ["python", str(default)] if default.is_file() else None
+            if command:
+                binding.update(command=command, timeout=int(meta.get("timeout", 60)),
+                               parameters=meta.get("parameters"))
+    else:
+        binding = {}
+    if not isinstance(binding, dict):
+        raise ValueError(f"{_MANIFEST} must contain an object")
+    tool_name = binding.get("toolName", _default_tool_name(name))
+    if not isinstance(tool_name, str) or not _FUNCTION_NAME.fullmatch(tool_name):
+        raise ValueError("invalid local toolName")
+    spec = {
+        "name": tool_name,
+        "source": "project",
+        "skillName": name,
+        "description": meta.get("description", ""),
+        "type": "instruction",
+        "body": body,
+        "dir": str(directory),
+        "path": str(skill_md),
+        "defaultEnabled": bool(meta.get("enabled", True)) if legacy else True,
+    }
+    if "command" in binding:
+        command = binding["command"]
+        if not isinstance(command, list) or not command or not all(isinstance(arg, str) and arg for arg in command):
+            raise ValueError("command must be a non-empty array of strings")
+        timeout = binding.get("timeout", 60)
+        if type(timeout) is not int or timeout < 1:
+            raise ValueError("timeout must be a positive integer")
+        parameters = binding.get("parameters")
+        if parameters is None:
+            parameters = {"type": "object", "properties": {"input": {"type": "string"}}, "required": []}
+        if not isinstance(parameters, dict) or parameters.get("type") != "object":
+            raise ValueError("parameters must describe an object")
+        spec.update(type="tool", command=command, timeout=timeout, parameters=parameters)
+    return spec
+
+
+def _external_roots() -> list[tuple[str, Path]]:
+    try:
+        home = Path.home()
+    except (OSError, RuntimeError):
+        home = None
+    roots = [("agents", home / ".agents" / "skills")] if home else []
+    configured = os.environ.get("CODEX_HOME")
+    codex_home = home / ".codex" if home else None
+    if configured:
+        try:
+            codex_home = Path(configured).expanduser()
+        except (OSError, RuntimeError):
+            logger.warning("skill.codex_home_unavailable")
+    if codex_home:
+        codex = codex_home / "skills"
+        roots.extend([("codex", codex), ("codex_system", codex / ".system")])
+    if home:
+        roots.extend([("workbuddy", home / ".workbuddy" / "skills"),
+                      ("codebuddy", home / ".codebuddy" / "skills")])
+    return roots
+
+
+def _discover() -> dict[str, dict]:
+    from .tool_registry import is_registered
+
+    candidates = []
+    for path in sorted(SKILLS_DIR.glob("*/SKILL.md")):
+        try:
+            candidates.append(_read_skill(path))
+        except (OSError, ValueError, TypeError, yaml.YAMLError) as exc:
+            logger.warning("skill.invalid path=%s reason=%s", path, _safe_error(exc))
+    # A custom binding cannot claim another bundle's standard name. In collisions
+    # prefer the bundle whose ID is its own name or its original underscore spelling.
+    slugs = {s["skillName"] for s in candidates}
+    candidates.sort(key=lambda s: s["name"] not in (s["skillName"], s["skillName"].replace("-", "_")))
+    specs = {}
+    accepted_slugs = set()
+    for spec in candidates:
+        tool, slug = spec["name"], spec["skillName"]
+        if (slug in accepted_slugs or tool in specs or (tool != slug and tool in slugs)
+                or is_registered(tool) or is_registered(slug)):
+            logger.warning("skill.name_collision skill=%s tool=%s", slug, tool)
             continue
-        if ":" not in line:
-            i += 1
+        specs[tool] = spec
+        accepted_slugs.add(slug)
+
+    # Local bindings and registered tools keep their IDs and aliases. The external
+    # function ID includes its source, so installing a duplicate in another host
+    # never retargets an already configured team.
+    for namespace, root in _external_roots():
+        try:
+            files = sorted(root.glob("*/SKILL.md"))
+        except OSError as exc:
+            logger.warning("skill.root_unreadable path=%s reason=%s", root, _safe_error(exc))
             continue
-        key, _, val = line.partition(":")
-        key = key.strip()
-        val = val.strip()
-        # 单行 JSON 块（parameters 等）：先试单行解析，失败再向下累积到可解析为止
-        if val[:1] in ("{", "["):
+        for path in files:
             try:
-                meta[key] = json.loads(val)
-                i += 1
+                spec = _read_skill(path, namespace)
+            except (OSError, RuntimeError, ValueError, TypeError, yaml.YAMLError) as exc:
+                logger.warning("skill.invalid path=%s reason=%s", path, _safe_error(exc))
                 continue
-            except json.JSONDecodeError:
-                pass
-            buf = val
-            j = i + 1
-            while j < len(fm_lines):
-                buf += "\n" + fm_lines[j]
-                try:
-                    meta[key] = json.loads(buf)
-                    i = j + 1
-                    break
-                except json.JSONDecodeError:
-                    j += 1
-            else:
-                meta[key] = val  # 解析失败则保留原串
-                i = j
-            continue
-        # 标量
-        low = val.lower()
-        if low in ("true", "false"):
-            meta[key] = low == "true"
-        elif low.isdigit():
-            meta[key] = int(val)
-        else:
-            meta[key] = val
-        i += 1
-
-    return meta, body
+            tool = spec["name"]
+            if tool in specs or tool in accepted_slugs or is_registered(tool):
+                logger.warning("skill.name_collision skill=%s tool=%s", spec["skillName"], tool)
+                continue
+            specs[tool] = spec
+    return specs
 
 
-def _as_cmd_list(cmd: Any) -> List[str]:
-    """把 command 字段规范成参数列表。"""
-    if isinstance(cmd, list):
-        return list(cmd)
-    if isinstance(cmd, str):
-        return cmd.split()
-    return []
+def _state_path(spec: dict) -> Path:
+    if spec["source"] != "project":
+        # A shared deployment or imported backup may run under a different OS user.
+        # Share the switch across workers only for this installed package location.
+        location = os.path.normcase(os.path.abspath(spec["path"]))
+        digest = hashlib.sha256(location.encode("utf-8")).hexdigest()[:24]
+        return config.DATA_DIR / "skills" / spec["source"] / f"{digest}.enabled"
+    return config.DATA_DIR / "skills" / f"skill-{spec['skillName']}.enabled"
+
+
+def _is_enabled(spec: dict) -> bool:
+    try:
+        return _state_path(spec).read_text(encoding="ascii") == "true"
+    except FileNotFoundError:
+        return spec["defaultEnabled"]
+    except (OSError, UnicodeError) as exc:
+        logger.warning("skill.state_unreadable skill=%s reason=%s", spec["skillName"], _safe_error(exc))
+        return False
+
+
+def _catalog_generation() -> str:
+    try:
+        return (config.DATA_DIR / "skills" / ".cache" / "catalog").read_text(encoding="ascii")
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeError) as exc:
+        logger.warning("skill.catalog_unreadable reason=%s", _safe_error(exc))
+        return ""
+
+
+def _publish_catalog() -> None:
+    cache = config.DATA_DIR / "skills" / ".cache"
+    _atomic_write(cache / "catalog", uuid.uuid4().hex, cache)
+
+
+def _atomic_write(path: Path, value: str, staging: Path) -> None:
+    staging.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(dir=staging)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(value)
+        os.replace(temp_name, path)
+    finally:
+        Path(temp_name).unlink(missing_ok=True)
+
+
+_CATALOG_LOCK = threading.Lock()
+_GENERATION = _catalog_generation()
+_REGISTRY = _discover()
+
+
+def _catalog() -> dict[str, dict]:
+    global _REGISTRY, _GENERATION
+    generation = _catalog_generation()
+    if generation != _GENERATION:
+        with _CATALOG_LOCK:
+            generation = _catalog_generation()
+            if generation != _GENERATION:
+                _REGISTRY = _discover()
+                _GENERATION = generation
+    return _REGISTRY
+
+
+def _lookup(name: str, *, enabled_only: bool = False) -> Optional[dict]:
+    from .tool_registry import is_registered
+
+    catalog = _catalog()
+    if name in catalog:
+        spec = catalog[name]
+        return spec if not enabled_only or _is_enabled(spec) else None
+    if is_registered(name):
+        return None
+    for spec in catalog.values():
+        if spec["skillName"] == name:
+            if not enabled_only or _is_enabled(spec):
+                return spec
+            # Local aliases remain reserved even if the local tool is disabled.
+            if spec["source"] == "project":
+                return None
+    return None
+
+
+def is_external_skill(name: str) -> bool:
+    """Return whether the ID identifies an enabled, read-only local host skill."""
+    spec = _lookup(name, enabled_only=True)
+    return bool(spec and spec["source"] != "project")
+
+
+def resolve_skill_tool_name(name: str) -> Optional[str]:
+    """Return the enabled function ID for either the package name or its historical ID."""
+    spec = _lookup(name, enabled_only=True)
+    return spec["name"] if spec else None
+
+
+def get_skill_name(name: str) -> Optional[str]:
+    """Return the advertised package name for an enabled function ID or package name."""
+    spec = _lookup(name, enabled_only=True)
+    return spec["skillName"] if spec else None
+
+
+def reload_skills() -> int:
+    """重新扫描技能目录，返回生效的技能数量。"""
+    _publish_catalog()
+    return sum(_is_enabled(s) for s in _catalog().values())
+
+
+def scan_skills() -> List[Dict[str, Any]]:
+    """列出目录中的技能，包括已禁用项和工具 ID 到技能名的映射。"""
+    return [
+        {key: s[key] for key in ("name", "skillName", "type", "description", "path", "source")}
+        | {"enabled": _is_enabled(s), "hasScript": s["type"] == "tool"}
+        for s in _discover().values()
+    ]
+
+
+def set_skill_enabled(name: str, enabled: bool) -> bool:
+    """Persist an explicit host override without changing the installed bundle."""
+    _publish_catalog()
+    spec = _lookup(name)
+    if spec is None:
+        return False
+    path = _state_path(spec)
+    _atomic_write(path, "true" if enabled else "false", path.parent / ".cache")
+    return True
 
 
 def _resolve_command(command: List[str]) -> List[str]:
-    """把命令首项的 'python'/'python3' 替换为当前解释器，保证用对环境。"""
     cmd = list(command)
-    if cmd and cmd[0] in ("python", "python3"):
+    if cmd[0] in ("python", "python3"):
         cmd[0] = sys.executable
     return cmd
 
 
-# --------------------------------------------------------------------------- #
-# 目录发现
-# --------------------------------------------------------------------------- #
-def _discover() -> Dict[str, Dict[str, Any]]:
-    """扫描 ``backend/skills/<name>/SKILL.md``，返回 {tool_name: spec}（仅含 enabled）。"""
-    specs: Dict[str, Dict[str, Any]] = {}
-    if not SKILLS_DIR.exists():
-        return specs
-    for d in sorted(p for p in SKILLS_DIR.iterdir() if p.is_dir()):
-        skill_md = d / "SKILL.md"
-        if not skill_md.exists():
-            continue
-        try:
-            meta, body = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-
-        name = meta.get("name") or d.name
-        if not meta.get("enabled", True):
-            continue
-
-        stype = meta.get("type", "instruction")
-        spec: Dict[str, Any] = {
-            "name": name,
-            "description": meta.get("description", ""),
-            "type": stype,
-            "body": body,
-            "dir": str(d),
-            "path": str(skill_md),
-            "enabled": bool(meta.get("enabled", True)),
-        }
-
-        if stype == "tool":
-            cmd = meta.get("command")
-            if not cmd:
-                # 默认约定：scripts/<dir-name>.py
-                default = d / "scripts" / f"{d.name}.py"
-                cmd = [str(default)] if default.exists() else None
-            if not cmd:
-                # 没有可执行入口的工具型技能退化为指令型，避免注册一个调不动的死工具
-                spec["type"] = "instruction"
-            else:
-                spec["command"] = _as_cmd_list(cmd)
-                spec["timeout"] = int(meta.get("timeout", 60))
-                spec["parameters"] = meta.get("parameters") or {
-                    "type": "object",
-                    "properties": {
-                        "input": {"type": "string", "description": "传给技能的原始输入"}
-                    },
-                    "required": [],
-                }
-
-        specs[name] = spec
-    return specs
-
-
-_REGISTRY = _discover()
-
-
-def reload_skills() -> int:
-    """重新扫描技能目录（运行期新增/修改技能后调用）。返回发现的技能数量。"""
-    global _REGISTRY
-    _REGISTRY = _discover()
-    return len(_REGISTRY)
-
-
-def scan_skills() -> List[Dict[str, Any]]:
-    """扫描全部技能目录（含 disabled），供管理界面展示。
-
-    返回列表中每个技能都带 ``enabled`` 与 ``path`` 字段；工具型技能额外带
-    ``hasScript`` 指示是否真有可执行入口。
-    """
-    result: List[Dict[str, Any]] = []
-    if not SKILLS_DIR.exists():
-        return result
-    for d in sorted(p for p in SKILLS_DIR.iterdir() if p.is_dir()):
-        skill_md = d / "SKILL.md"
-        if not skill_md.exists():
-            continue
-        try:
-            meta, _body = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        name = meta.get("name") or d.name
-        stype = meta.get("type", "instruction")
-        has_script = False
-        if stype == "tool":
-            cmd = meta.get("command")
-            if cmd:
-                has_script = True
-            else:
-                default = d / "scripts" / f"{d.name}.py"
-                has_script = default.exists()
-        result.append(
-            {
-                "name": name,
-                "type": stype,
-                "description": meta.get("description", ""),
-                "enabled": bool(meta.get("enabled", True)),
-                "hasScript": has_script,
-                "path": str(skill_md),
-            }
-        )
-    return result
-
-
-def set_skill_enabled(name: str, enabled: bool) -> bool:
-    """修改某技能的启用状态（改写其 SKILL.md frontmatter 的 ``enabled`` 行）。
-
-    成功改写并刷新运行期注册表后返回 ``True``；找不到该技能返回 ``False``。
-    """
-    for s in scan_skills():
-        if s["name"] != name:
-            continue
-        p = Path(s["path"])
-        try:
-            text = p.read_text(encoding="utf-8")
-        except Exception:
-            return False
-        new_val = "true" if enabled else "false"
-        pat = re.compile(r"^(enabled\s*:\s*)(true|false)\s*$", re.MULTILINE)
-        if pat.search(text):
-            text = pat.sub(lambda m: f"{m.group(1)}{new_val}", text)
-        else:
-            # frontmatter 内没有 enabled 行：在开头的 --- 之后插入一行
-            text = text.replace("---", f"---\nenabled: {new_val}", 1)
-        try:
-            p.write_text(text, encoding="utf-8")
-        except Exception:
-            return False
-        reload_skills()
-        return True
-    return False
-
-
-# --------------------------------------------------------------------------- #
-# 对外 API
-# --------------------------------------------------------------------------- #
 def get_skill_tools() -> List[Dict[str, Any]]:
-    """返回所有已启用技能的 OpenAI function-calling 工具 schema。
-
-    每个技能暴露为一个独立工具（name + description 常驻上下文，正文按需懒加载），
-    与 Claude Code / Codex 的技能目录一致；指令型技能使用空参数 schema，
-    工具型技能使用其自身声明的 parameters schema。
-    """
+    """按本地工具 ID 暴露已启用技能的函数签名，指令正文在调用时交给模型。"""
     tools: List[Dict[str, Any]] = []
-    for spec in _REGISTRY.values():
-        if spec["type"] == "tool":
+    for spec in _catalog().values():
+        if not _is_enabled(spec):
+            continue
+        if spec["source"] != "project":
+            params = {"type": "object", "properties": {
+                "reference": {"type": "string", "description": "可选，读取本技能正文提到的 references/ 相对文本路径"},
+                "offset": {"type": "integer", "minimum": 0, "description": "分段读取时使用上次返回的 nextOffset"},
+            }}
+        elif spec["type"] == "tool":
             params = spec.get("parameters", {"type": "object", "properties": {}})
         else:
             params = {"type": "object", "properties": {}}
@@ -308,15 +405,55 @@ def get_skill_tools() -> List[Dict[str, Any]]:
 
 def is_skill_tool(name: str) -> bool:
     """该工具名是否属于已发现的技能（白名单内）。"""
-    return name in _REGISTRY
+    return resolve_skill_tool_name(name) is not None
 
 
 def list_skills() -> List[Dict[str, Any]]:
     """列出已发现的技能（供管理界面 / 调试使用）。"""
     return [
-        {"name": s["name"], "type": s["type"], "description": s["description"]}
-        for s in _REGISTRY.values()
+        {"name": s["name"], "skillName": s["skillName"], "type": s["type"], "description": s["description"]}
+        for s in _catalog().values() if _is_enabled(s)
     ]
+
+
+def _external_result(spec: dict, params: dict) -> dict:
+    """Read only instructions or a named UTF-8 reference in this installed package."""
+    result = {"success": True, "skill": spec["name"]}
+    try:
+        if "reference" not in params:
+            current, _, body = _external_document(Path(spec["path"]), read_body=True)
+            if current != spec["skillName"]:
+                raise ValueError("技能已更名，请重新扫描")
+            return {**result, "type": "instruction", "instructions": body}
+        reference = params["reference"]
+        if not isinstance(reference, str) or ":" in reference or PureWindowsPath(reference).drive:
+            raise ValueError("需要 references/ 下的相对路径")
+        relative = PurePosixPath(reference.replace("\\", "/"))
+        if (len(relative.parts) < 2 or relative.parts[0] != "references" or ".." in relative.parts):
+            raise ValueError("需要 references/ 下的相对路径")
+        bundle = Path(spec["dir"]).resolve(strict=True)
+        references = (bundle / "references").resolve(strict=True)
+        file = (bundle / relative).resolve(strict=True)
+        if not references.is_relative_to(bundle) or not file.is_relative_to(references) or not file.is_file():
+            raise ValueError("参考文件必须在当前技能包的 references/ 中")
+        offset = params.get("offset", 0)
+        if type(offset) is not int or not 0 <= offset <= file.stat().st_size:
+            raise ValueError("offset 必须是有效的非负字符位置")
+        with file.open(encoding="utf-8-sig") as handle:
+            remaining = offset
+            while remaining:
+                skipped = handle.read(min(remaining, _REFERENCE_CHARS))
+                if not skipped:
+                    raise ValueError("offset 超过参考文件长度")
+                remaining -= len(skipped)
+            content = handle.read(_REFERENCE_CHARS + 1)
+        if "\0" in content:
+            raise ValueError("仅支持 UTF-8 文本参考文件")
+        return {**result, "type": "reference", "reference": relative.as_posix(),
+                "content": content[:_REFERENCE_CHARS],
+                "nextOffset": offset + _REFERENCE_CHARS if len(content) > _REFERENCE_CHARS else None}
+    except (OSError, UnicodeError, ValueError, RuntimeError, yaml.YAMLError):
+        return {"success": False, "skill": spec["name"], "error": "无法读取技能正文或指定的包内 UTF-8 参考资料，请检查路径和 offset。"}
 
 
 def invoke_skill(
@@ -328,12 +465,15 @@ def invoke_skill(
     * 工具型：subprocess 执行命令（stdin=JSON 参数，env X_SPACE_KEY=space_id），
       stdout 解析为 JSON 回灌模型。
     """
-    spec = _REGISTRY.get(name)
+    spec = _lookup(name, enabled_only=True)
     if spec is None:
         logger.warning("skill.unknown name=%s", name)
         return {"success": False, "error": f"未知或未启用的技能: {name}"}
 
-    # —— 指令型：懒加载正文，作为工作指引回灌 —— #
+    name = spec["name"]
+    if spec["source"] != "project":
+        return _external_result(spec, params)
+    # —— 指令型：按需给模型返回工作指引 —— #
     if spec["type"] == "instruction":
         logger.info("skill.complete name=%s type=instruction success=true", name)
         return {
@@ -444,6 +584,9 @@ def invoke_skill(
 
 __all__ = [
     "SKILLS_DIR",
+    "resolve_skill_tool_name",
+    "get_skill_name",
+    "is_external_skill",
     "get_skill_tools",
     "is_skill_tool",
     "invoke_skill",

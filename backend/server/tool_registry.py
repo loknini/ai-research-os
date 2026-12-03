@@ -163,8 +163,8 @@ def tool_needs_approval(
 ) -> Tuple[bool, str]:
     """判断某工具在当前审批模式下是否需要用户审批。
 
-    返回 ``(needed, policy)``；未注册工具 / 技能工具默认不需要审批（技能由
-    SKILL.md 白名单兜底，subprocess 无写库副作用）。
+    返回 ``(needed, policy)``。技能由安装目录与全局启停状态管理，
+    本地命令绑定使用部署者配置的入口。
     """
     mode = mode or os.environ.get("AGENT_APPROVAL_MODE", MODE_AUTO)
     require_override = {
@@ -209,7 +209,7 @@ def execute(
         if t.strip()
     }
 
-    # —— 技能工具：subprocess 派发（无 DB 写副作用，不参与审批） —— #
+    # 技能通过 SkillBridge 读取指令或执行本地绑定。
     if is_skill_tool(name):
         resolved = space_id if space_id is not None else "__default__"
         return invoke_skill(name, parameters, resolved)

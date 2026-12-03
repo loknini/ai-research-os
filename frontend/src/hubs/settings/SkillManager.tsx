@@ -17,8 +17,14 @@ import {
   ChevronUp,
 } from 'lucide-react'
 
+const SOURCE_LABELS = {
+  project: '项目技能', agents: '共享技能目录', codex: 'Codex', workbuddy: 'WorkBuddy', codebuddy: 'CodeBuddy',
+}
+
 interface SkillInfo {
   name: string
+  skillName?: string
+  source?: keyof typeof SOURCE_LABELS
   type: 'instruction' | 'tool'
   description: string
   enabled: boolean
@@ -28,12 +34,14 @@ interface SkillInfo {
 
 export default function SkillManager() {
   const [skills, setSkills] = useState<SkillInfo[]>([])
+  const [sourceFilter, setSourceFilter] = useState('all')
   const [loading, setLoading] = useState(false)
   const [toggling, setToggling] = useState<string | null>(null)
   const [expanded, setExpanded] = useState<string | null>(null)
   const [paramsDraft, setParamsDraft] = useState<Record<string, string>>({})
   const [running, setRunning] = useState<string | null>(null)
   const [results, setResults] = useState<Record<string, any>>({})
+  const visibleSkills = skills.filter(skill => sourceFilter === 'all' || (skill.source ?? 'project') === sourceFilter)
 
   const loadSkills = useCallback(async () => {
     setLoading(true)
@@ -58,14 +66,18 @@ export default function SkillManager() {
   }, [loadSkills])
 
   const handleReload = async () => {
+    setLoading(true)
     try {
       const resp = await apiRequest('/api/skills/reload', { method: 'POST' })
       const data = await resp.json()
       if (data.success) {
         toast({ title: '已重新扫描技能目录', description: `生效技能 ${data.count} 个`, variant: 'success' })
+      } else {
+        toast({ title: '重新扫描失败', description: data.error || data.message, variant: 'error' })
       }
     } catch (e) {
       console.error('reload skills error', e)
+      toast({ title: '重新扫描失败', description: '无法连接到后端服务器', variant: 'error' })
     } finally {
       loadSkills()
     }
@@ -122,7 +134,11 @@ export default function SkillManager() {
       const data = await resp.json()
       if (data.success) {
         setResults((prev) => ({ ...prev, [name]: data.result }))
-        toast({ title: '技能执行完成', description: name, variant: 'success' })
+        if (data.result?.success === false) {
+          toast({ title: '技能调用失败', description: data.result.error || name, variant: 'error' })
+        } else {
+          toast({ title: '技能调用完成', description: name, variant: 'success' })
+        }
       } else {
         setResults((prev) => ({ ...prev, [name]: { error: data.error || data.message } }))
         toast({ title: '技能执行失败', description: data.error || data.message, variant: 'error' })
@@ -146,7 +162,7 @@ export default function SkillManager() {
           <div className="flex-1">
             <CardTitle>技能管理 (Skills)</CardTitle>
             <CardDescription>
-              后端 Agent 可调用的技能（目录式发现，对齐 Agent Skills 开放标准）。可在对话中让模型按描述自动调用，或用 <code>/skill &lt;名称&gt; {'{...}'}</code> 手动触发。
+              自动发现后端所在电脑的技能。启用外部技能后，此部署的聊天和专家团队可以使用其指引。
             </CardDescription>
           </div>
           <Button variant="outline" size="sm" onClick={handleReload} disabled={loading}>
@@ -156,15 +172,27 @@ export default function SkillManager() {
         </div>
       </CardHeader>
       <CardContent className="space-y-4">
+        {skills.length > 0 && <label className="flex items-center gap-2 text-sm">
+          来源
+          <select className="rounded border bg-background px-2 py-1" value={sourceFilter}
+            onChange={(event) => setSourceFilter(event.target.value)}>
+            <option value="all">全部来源</option>
+            {Object.entries(SOURCE_LABELS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select>
+        </label>}
         {skills.length === 0 && (
           <p className="text-sm text-muted-foreground">
-            尚未发现任何技能。在 <code>backend/skills/&lt;name&gt;/SKILL.md</code> 放入技能目录即可被自动发现。
+            尚未发现技能。可以在后端用户的技能目录中安装技能，然后点击「重新扫描」。
           </p>
         )}
 
-        {skills.map((skill) => {
-          const isOpen = expanded === skill.name
-          const result = results[skill.name]
+        {skills.length > 0 && visibleSkills.length === 0 &&
+          <p className="text-sm text-muted-foreground">该来源当前没有已安装的技能。</p>}
+        {visibleSkills.map((skill) => {
+          const name = skill.name
+          const title = skill.skillName ?? name
+          const isOpen = expanded === name
+          const result = results[name]
           return (
             <div
               key={skill.name}
@@ -173,7 +201,8 @@ export default function SkillManager() {
               <div className="flex items-start gap-3">
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-medium text-foreground">{skill.name}</span>
+                    <span className="font-medium text-foreground">{title}</span>
+                    <Badge variant="outline">{SOURCE_LABELS[skill.source ?? 'project']}</Badge>
                     <Badge
                       className={
                         skill.type === 'tool'
@@ -199,8 +228,8 @@ export default function SkillManager() {
                   <input
                     type="checkbox"
                     checked={skill.enabled}
-                    disabled={toggling === skill.name}
-                    onChange={(e) => handleToggle(skill.name, e.target.checked)}
+                    disabled={toggling === name}
+                    onChange={(e) => handleToggle(name, e.target.checked)}
                     className="rounded border-gray-300"
                   />
                   启用
@@ -211,28 +240,32 @@ export default function SkillManager() {
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => setExpanded(isOpen ? null : skill.name)}
+                  onClick={() => setExpanded(isOpen ? null : name)}
                 >
                   {isOpen ? <ChevronUp className="w-4 h-4 mr-1" /> : <ChevronDown className="w-4 h-4 mr-1" />}
-                  {isOpen ? '收起' : '运行'}
+                  {isOpen ? '收起' : '详情与测试'}
                 </Button>
               </div>
 
               {isOpen && (
                 <div className="space-y-2 pt-1">
+                  {title !== name && (
+                    <p className="text-xs text-muted-foreground">工具 ID <code>{name}</code></p>
+                  )}
+                  {skill.path && <p className="break-all text-xs text-muted-foreground">技能文件 <code>{skill.path}</code></p>}
                   <label className="text-xs font-medium text-muted-foreground">
                     参数 (JSON 对象，可留空传 {'{}'})
                   </label>
                   <Input
-                    value={paramsDraft[skill.name] ?? '{}'}
+                    value={paramsDraft[name] ?? '{}'}
                     onChange={(e) =>
-                      setParamsDraft((prev) => ({ ...prev, [skill.name]: e.target.value }))
+                      setParamsDraft((prev) => ({ ...prev, [name]: e.target.value }))
                     }
-                    placeholder='{"arxiv_id":"1706.03762"}'
+                    placeholder={skill.source && skill.source !== 'project' ? '{"reference":"references/guide.md"}' : '{}'}
                     className="font-mono text-xs"
                   />
-                  <Button size="sm" onClick={() => handleRun(skill.name)} disabled={running === skill.name}>
-                    {running === skill.name ? (
+                  <Button size="sm" onClick={() => handleRun(name)} disabled={!skill.enabled || running === name}>
+                    {running === name ? (
                       <Loader2 className="w-4 h-4 mr-2 animate-spin" />
                     ) : (
                       <Play className="w-4 h-4 mr-2" />
@@ -270,8 +303,7 @@ export default function SkillManager() {
         <div className="flex items-start gap-2 pt-1 text-xs text-muted-foreground">
           <Terminal className="w-4 h-4 mt-0.5 shrink-0" />
           <p>
-            提示：在任意对话中输入 <code>/skill arxiv_reader {'{"arxiv_id":"1706.03762"}'}</code> 即可手动调用技能；
-            不带参数时模型会按各技能的 description 自动决定是否调用。
+            启用 arXiv 检索后，可在允许使用它的会话中输入 <code>/skill arxiv-reader {'{"arxiv_id":"1706.03762"}'}</code> 查找指定论文。
           </p>
         </div>
       </CardContent>

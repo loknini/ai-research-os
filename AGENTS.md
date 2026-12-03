@@ -42,7 +42,7 @@
 │   │   ├── deps.py        # get_space_id 空间隔离依赖
 │   │   └── routers/       # tasks / projects / notes / papers / chat / agent / settings ...
 │   ├── resources/agents/  # Agent 角色、模板与内置团队 JSON
-│   ├── skills/            # Agent Skills（backend/skills/<name>/SKILL.md，零依赖约定）
+│   ├── skills/            # 开放格式的 Agent Skills，每个技能包可附本工作台的工具绑定
 │   └── requirements.txt   # 后端依赖（不含 openai）
 ├── scripts/               # Python 后端脚本（业务逻辑，输出 JSON 供后端解析）
 │   ├── database.py        # SQLite 兼容门面（保留既有导入路径）
@@ -172,6 +172,8 @@ npm run dev
   但 settings/backup/skills/swanlab 等敏感全局能力必须通过 `Depends(require_admin)`：本机免令牌，远程要求 `X-Admin-Token`。
 - **更新语义**：返回布尔值的单条更新或删除操作用 `rowcount > 0` 表示成功，按实体 ID 和空间筛选。返回记录或数量的仓储遵循各自契约。
 - **新增工具 = 新模块**：工具用 `@register_tool` 装饰器写在 `backend/server/tools/<name>.py`（自动发现），不要在 Agent 主循环里硬编码工具分支。
+- **技能包**：在 `backend/skills/<skill-name>/SKILL.md` 按 Agent Skills 规范填写与目录同名的 `name` 和触发用途 `description`。本地命令、参数和已有团队引用的工具 ID 放在可选的 `ai-research-os.json`。示例见[技能开发说明](./docs/AGENT-LLM.md#5-agent-skills)。
+- **外部技能**：后端还会发现运行用户的 Codex、WorkBuddy、CodeBuddy 和共享技能目录，默认关闭。管理界面和团队配置应按唯一工具 ID 操作，这样同名的不同来源可以共存。宿主安装目录只读。
 - **工具策略标注**：只读工具 `policy="safe"`；写库等有副作用 `policy="sensitive"`；删除/覆盖等不可逆 `policy="dangerous"`（非 strict 模式自动拦截）。
 
 ---

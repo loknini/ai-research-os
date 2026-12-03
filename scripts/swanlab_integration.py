@@ -7,17 +7,17 @@ SwanLab 数据拉取集成模块
 import json
 import os
 import sys
-from pathlib import Path
 from typing import List, Dict, Optional, Any
 from datetime import datetime
 
-# 配置存储路径
-DATA_DIR = Path(os.environ.get('DATA_DIR', '../data'))
+if __package__:
+    from .storage_paths import resolve_data_dir
+else:  # Also support direct invocation of the standalone script.
+    from storage_paths import resolve_data_dir
+
+DATA_DIR = resolve_data_dir(os.getenv("DATA_DIR"))
 SWANLAB_CONFIG_FILE = DATA_DIR / '.swanlab' / 'config.json'
 SWANLAB_CACHE_FILE = DATA_DIR / '.swanlab' / 'cache.json'
-
-# 确保目录存在
-(DATA_DIR / '.swanlab').mkdir(parents=True, exist_ok=True)
 
 
 class SwanLabIntegration:
@@ -266,6 +266,7 @@ class SwanLabIntegration:
     def _cache_data(self, data: Dict[str, Any]):
         """缓存数据到本地"""
         try:
+            SWANLAB_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
             with open(SWANLAB_CACHE_FILE, 'w', encoding='utf-8') as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
         except Exception as e:
@@ -299,6 +300,7 @@ def save_config(api_key: str, api_url: str = "https://api.swanlab.cn/api",
         import base64
         encoded = base64.b64encode(json.dumps(config).encode()).decode()
         
+        SWANLAB_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
         with open(SWANLAB_CONFIG_FILE, 'w') as f:
             f.write(encoded)
         

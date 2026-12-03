@@ -21,6 +21,6 @@
 - **验收**：`_cases/` 归零或仅保留确需进程隔离的场景；固定黄金集具备来源、评审和版本记录，
   在无用户数据库、无外部 LLM 的环境中可重复通过。
 
-## SwanLab 脚本入口
+## SwanLab 远程同步
 
-从仓库根目录运行 `python -m scripts.swanlab_api check_status` 会得到 `ModuleNotFoundError: No module named 'swanlab_integration'`。后端以同样的包模块方式启动脚本，脚本却按顶层模块导入同目录的实现，因此读取缓存和状态时也会失败。修复后应在未配置 SwanLab Key 时从相同入口取得结构化状态，再验证需要凭据的远程操作。[SwanLab 脚本](../scripts/swanlab_api.py) · [子进程启动方式](../backend/server/helpers.py)
+设置页可以保存自定义 API URL，当前 SDK 客户端创建时仅接收凭据，自定义 URL 尚未传入。验证私有化部署时，需要覆盖连接测试与实验拉取，并确认两个请求都到达配置的端点。[SwanLab 客户端](../scripts/swanlab_integration.py)

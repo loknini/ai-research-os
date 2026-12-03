@@ -91,6 +91,7 @@ Base URL 包含服务商要求的版本前缀，客户端在其后拼接请求�
 | `create_project` | 用户明确要求时创建软件项目 |
 | `create_note` | 用户明确要求时创建笔记 |
 | `get_stats` | 汇总各模块统计数据 |
+| 管理员已启用的外部指令技能 | 读取本机安装包的工作指引，按需读取该包的参考文本 |
 
 `services/chat_tools.py` 维护显式清单，排除 dangerous 工具；新注册工具或技能不会自动进入 Chat。请求读取当前启用状态，执行器再次校验。模型越界调用会补齐失败结果并进入无工具收尾；自定义系统提示、旧会话与 `/skill` 都不能绕过执行范围。创建操作的用户意图由系统提示约束，服务端不使用关键词猜测授权。
 
@@ -125,7 +126,7 @@ Agent 直接从全局注册表获取工具，再按节点白名单限制执行�
 最终收尾等多次模型请求的供应商 usage 相加，并记录请求次数。`LLMClient` 对同一次
 流中可能重复出现的累计 usage 只采用最后一份，避免兼容供应商造成重复计数。
 
-`/skill <name> <args>` 开头的消息在查询改写和 RAG 检索之前识别，本轮跳过自动文档检索与查询嵌入，不改变会话保存的知识增强设置。仅直接调用 Chat 清单内已启用的技能；其他技能返回可见的能力说明与专家团队入口，不执行。执行结果以配对的工具消息连同用户问题和对话历史传给 LLM 总结，网页与论文内容只作为不可信事实证据；指令型技能正文注入系统提示。前端起始显示工具处理阶段，不显示「正在检索文档」，本轮 `rag_sources` 返回 `enabled: false`。
+`/skill <name> <args>` 开头的消息在查询改写和 RAG 检索之前识别，本轮跳过自动文档检索与查询嵌入。Chat 先按会话权限检查技能。内置搜索将真实结果交给模型总结；外部指引作为工具消息交给现有多轮循环，可以继续读取包内参考资料或调用本会话允许的其他工具。
 
 工具循环由 `services/chat_guard.py` 做请求级保护：最多 6 轮模型推理、最多 8 次
 实际工具执行，`web_search` 最多 4 次；完全相同的工具与参数不会重复执行，连续失败
@@ -146,7 +147,7 @@ Chat 的 RAG 查询构造在 `services/chat_retrieval.py`：自足的问题直�
 
 正文使用 `remark-math` 与 `rehype-katex`，字体和 CSS 随前端构建存放本地。兼容美元与 LaTeX 括号分隔符，代码不做公式分隔符替换，引用角标在 Markdown AST 正文文本中转换，不污染公式/代码。长块公式仅在消息内部横向滚动。
 
-联网工具没有因 RAG 而关闭。Chat 每次请求读取已启用技能及会话专家工具子集，模型按 `tool_choice: auto` 选择调用；提示明确要求联网/查证/时效问题使用可用的 `web_search`。用户可在聊天顶部专家设置中启用网络搜索，也可用 `/skill web_search {"query":"关键词"}` 显式调用；若技能未启用，则需在设置的技能管理中启用。
+Chat 每次请求读取已启用技能及会话专家工具子集，模型按 `tool_choice: auto` 选择调用。用户可在聊天顶部专家设置中选择联网搜索，也可用 `/skill web-search {"query":"关键词"}` 显式调用。技能可在设置的技能管理中启用。
 
 完整聊天页与浮动聊天都支持 `/` 技能菜单：输入 `/` 或 `/skill` 展示当前可用的技能，按名称筛选，方向键选择、Enter/Tab 选中、Esc 关闭。菜单每项一行显示名称和一句用途，窄屏省略用途、悬停查看全文；选中后清除命令前缀，在输入框显示可删除的技能标签并继续输入自然语言，空内容不能发送，空输入按 Backspace 可移除标签。中文输入法的 Enter 不会选择技能或发送消息。
 
@@ -292,53 +293,65 @@ submit_run(space_id, requirement, project_id, roles)
 
 ## 5. Agent Skills
 
-### 5.1 目录约定
+### 5.1 安装与移植
 
 ```
 backend/skills/
 └── <skill-name>/
-    ├── SKILL.md          # frontmatter + 正文 = 技能本体
-    └── scripts/          # 可选，tool 型技能的可执行文件
+    ├── SKILL.md              # 必需，YAML 元数据和操作说明
+    ├── scripts/              # 可选，可执行辅助脚本
+    ├── references/           # 可选，补充资料
+    ├── assets/               # 可选，模板等资源
+    └── ai-research-os.json   # 可选，本工作台的工具绑定
 ```
 
-与 Claude Code / Codex 的 Agent Skills 开放标准目录约定兼容，技能可直接互换。
+项目自带技能放在 `backend/skills/`。已在后端电脑安装的技能可原地使用。进入「设置 → 扩展能力 → 技能管理」，点击「重新扫描」，按来源找到技能并启用。后续请求会在各后端 worker 中刷新目录。这里的 `~` 是**运行后端的操作系统用户**的主目录。[Agent Skills 规范](https://agentskills.io/specification)
+
+| 来源 | 自动扫描的目录 |
+|---|---|
+| 共享技能目录 | `~/.agents/skills/` |
+| Codex | `$CODEX_HOME/skills/` 和其 `.system/` 子目录，默认使用 `~/.codex` |
+| WorkBuddy | `~/.workbuddy/skills/` |
+| CodeBuddy | `~/.codebuddy/skills/` |
+
+工作台扫描以上目录中直接安装的技能包，外部包默认关闭。管理员启用后，该部署的普通聊天可从 `/` 菜单选择该技能，专家团队可在节点工具列表中勾选。工作台只读原文件，各宿主分别管理自己的启停状态。API 的 `name` 是本工作台稳定的调用 ID；例如项目的 `arxiv_reader` 和外部的 `workbuddy-arxiv-reader` 可以同时使用。团队和会话配置保存这个 ID。
+
+外部技能可用 `{}` 读取正文，用 `{"reference":"references/guide.md"}` 读取包内 UTF-8 文本。较长的参考资料会返回 `nextOffset`，下次调用时通过 `offset` 续读。工作台不会运行外部包里声明的命令，或自动接管原宿主的插件、MCP 连接和登录状态。实际可执行的步骤取决于当前会话或团队具有的工具。
+
+例如，要在 Codex 或 DeepSeek Harness 项目中使用 arXiv 检索，可把整个 `backend/skills/arxiv-reader/` 复制到目标项目的 `.agents/skills/arxiv-reader/`。WorkBuddy 可从「添加技能 → 上传技能」导入本地包。使用 arXiv 检索时，宿主需要能运行 Python 并访问 arXiv。[Codex 技能目录](https://learn.chatgpt.com/docs/build-skills) · [DeepSeek Harness 技能目录](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/skill/skill-filesystem/README.md) · [WorkBuddy 导入说明](https://www.codebuddy.cn/docs/workbuddy/From-Beginner-to-Expert-Guide/Function-Description/Skills-Market)
 
 ### 5.2 SKILL.md 格式
 
-```yaml
+```markdown
 ---
-name: arxiv_reader
-description: 从 arXiv 抓取论文，返回结构化元数据。
-type: tool                      # tool | instruction
-command: ["python", "-m", "scripts.fetch_arxiv"]
-timeout: 60
-enabled: true
-parameters: {"type":"object","properties":{...},"required":[]}
+name: arxiv-reader
+description: 根据 arXiv ID、链接或关键词查找论文，核对作者、摘要和论文版本。
 ---
 
-正文：使用约定、返回字段说明、边界。
+在技能目录运行 `python -X utf8 scripts/fetch_arxiv.py`，通过标准输入传入 JSON。
+例如 `{"arxiv_id":"1706.03762v2"}`。从返回的 papers 中读取摘要、版本和链接。
 ```
 
-`skills_bridge.py` 用**零依赖的极简 frontmatter 解析**（支持标量 + 单行/多行 JSON 块），不引入 PyYAML。
+`name` 与目录同名，最多 64 个字符，可使用小写字母、数字和单词之间的连字符。`description` 必填，最多 1,024 个字符。加载器使用 PyYAML 解析文件头，支持多行描述和由字符串键值对组成的 `metadata`。
 
-### 5.3 两种类型
+### 5.3 工作台如何调用技能
 
-| type | 有无可执行入口 | 使用方式 |
-|---|---|---|
-| `instruction` | 无 | 正文作为工作流提示词注入，引导模型按流程行动 |
-| `tool` | 有 `command` | 注册为 function calling 工具；调用时 subprocess 执行，stdin 传 JSON 参数、stdout 读 JSON 结果，环境变量带 `X_SPACE_KEY` |
+仅有标准文件时，工作台把技能登记为指令型，调用时向模型提供正文。附带脚本或参考文件可以在正文中说明，目录本身不会触发执行。
+
+需要直接注册为函数工具时，部署者可在 `ai-research-os.json` 指定 `command` 参数数组、`parameters` 对象 schema 和 `timeout` 秒数。工作台以技能目录为工作目录，通过标准输入发送 JSON，从标准输出读取 JSON，并用环境变量 `X_SPACE_KEY` 传递空间。可选 `toolName` 指定模型和团队配置使用的工具 ID。例如 [arxiv-reader 的绑定](../backend/skills/arxiv-reader/ai-research-os.json) 使用 `arxiv_reader`，已有团队、历史消息和工具白名单可继续引用它。
+
+管理 API 和 Chat 显式技能命令都接受包名和工具 ID。Chat 仍会检查当前会话可用工具。每个技能的全局启停保存在 `data/skills/` 下，所有 worker 在后续调用时读取。
+
+旧格式自定义技能可继续使用原文件头。迁移某个包时，把工具 ID 填入 `toolName`，把命令、参数和超时移入本地绑定。旧包若在文件头写了 `enabled: false`，可先用新版管理页禁用一次，将该选择保存到数据目录，再替换技能文件。
 
 ### 5.4 内置示例
 
-| 技能 | type | 说明 |
+| 技能包 | 工作台类型 | 说明 |
 |---|---|---|
 | `arxiv-reader` | tool | 纯标准库从 arXiv Atom API 抓论文，返回结构化 JSON |
-| `code-review` | instruction | 结构化代码评审工作流：`get_stats` 定范围 → 逐项检查正确性/可读性/健壮性/安全 → 用 `create_task`/`create_note` 沉淀 |
+| `web-search` | tool | 搜索网页或读取给定 URL，返回来源链接 |
+| `code-review` | instruction | 按影响程度给出有代码依据的评审发现及修复建议 |
 | `demo-echo` | tool | 冒烟测试：验证 stdin JSON / `X_SPACE_KEY` / stdout JSON 三段管线 |
-
-### 5.5 安全边界
-
-**命令只能来自受信任的 SKILL.md，模型只提供参数，永远无法指定执行什么命令。** 新增技能等同于新增可执行代码，需按代码审查对待。
 
 ---
 

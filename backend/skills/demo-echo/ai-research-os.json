@@ -1,0 +1,22 @@
+{
+  "toolName": "demo_echo",
+  "command": [
+    "python",
+    "-X",
+    "utf8",
+    "scripts/echo.py"
+  ],
+  "timeout": 30,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "text": {
+        "type": "string",
+        "description": "要回显的文本"
+      }
+    },
+    "required": [
+      "text"
+    ]
+  }
+}

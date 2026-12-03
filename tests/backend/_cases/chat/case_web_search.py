@@ -207,8 +207,8 @@ check("非法 freshness 忽略并记 warnings", out.get("success") is True
 # ---------- 9. 预算断言 ----------
 total = sum(ws.TIMEOUTS[p] for p in ("duckduckgo", "bocha", "wikipedia"))
 check(f"搜索超时预算 {total}s 远低于技能 timeout(30s)", total <= 25)
-skill_md = (ROOT / "backend" / "skills" / "web-search" / "SKILL.md").read_text(encoding="utf-8")
-check("SKILL timeout 仍为 30", "timeout: 30" in skill_md)
+binding = json.loads((ROOT / "backend" / "skills" / "web-search" / "ai-research-os.json").read_text(encoding="utf-8"))
+check("宿主工具超时为 30s", binding["timeout"] == 30)
 
 # ---------- 10. SSRF 守卫 ----------
 def _public_dns(host, *args, **kwargs):

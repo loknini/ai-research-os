@@ -1,0 +1,32 @@
+{
+  "toolName": "web_search",
+  "command": [
+    "python",
+    "-X",
+    "utf8",
+    "scripts/web_search.py"
+  ],
+  "timeout": 30,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "description": "搜索关键词（中文/英文均可），越具体越好，例如 'GLM-4.5 发布 2025'；抓页面模式下可选，仅作回显"
+      },
+      "max_results": {
+        "type": "integer",
+        "description": "返回条数，默认 5，最大 10；抓页面模式下忽略"
+      },
+      "freshness": {
+        "type": "string",
+        "description": "时间过滤（可选）：day / week / month / year，仅 Bocha 后端支持"
+      },
+      "url": {
+        "type": "string",
+        "description": "抓页面模式（可选）：传入 http/https 链接即直接抓取该页正文，此时 query 可为空"
+      }
+    },
+    "required": []
+  }
+}

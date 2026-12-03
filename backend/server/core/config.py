@@ -17,9 +17,7 @@ from dotenv import load_dotenv
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# 项目根目录是 ``backend/`` 的父目录，即 ai-research-os 目录。
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
-DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
+from scripts.storage_paths import DEFAULT_DATA_DIR, PROJECT_ROOT, resolve_data_dir, resolve_db_path
 
 # 若存在项目根目录的 .env 或 backend/.env，则依次载入环境变量，供
 # pydantic-settings 读取。显式载入可以兼容运维人员选择其中任一配置文件。
@@ -103,15 +101,11 @@ class Settings(BaseSettings):
 
     @property
     def resolved_data_dir(self) -> Path:
-        if self.data_dir:
-            return Path(self.data_dir)
-        return DEFAULT_DATA_DIR
+        return resolve_data_dir(self.data_dir)
 
     @property
     def resolved_db_path(self) -> Path:
-        if self.db_path:
-            return Path(self.db_path)
-        return self.resolved_data_dir / "ai_research_os.db"
+        return resolve_db_path(self.db_path, self.resolved_data_dir)
 
 
 # 创建配置单例。

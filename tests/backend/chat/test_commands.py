@@ -16,7 +16,10 @@ def test_commands_follow_current_skills_and_chat_scope(app_client, monkeypatch):
     response = app_client.get('/api/chat/commands', headers=HEADERS)
     assert names(response) == {'web_search', 'arxiv_reader'}
     for command in response.json()['commands']:
-        assert command['command'] == '/skill ' + command['name']
+        prefix = '/skill ' + command['name'].replace('_', '-')
+        assert command['command'] == prefix
+        assert command['template'].startswith(prefix + ' ')
+        assert command['example'].startswith(prefix + ' ')
         assert 'query' in command['template']
         assert command['title'] and command['argumentHint'] and command['example']
         assert not {'path', 'timeout', 'handler', 'parameters'} & command.keys()

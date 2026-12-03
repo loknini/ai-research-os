@@ -1,0 +1,29 @@
+{
+  "toolName": "arxiv_reader",
+  "command": [
+    "python",
+    "-X",
+    "utf8",
+    "scripts/fetch_arxiv.py"
+  ],
+  "timeout": 60,
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "arxiv_id": {
+        "type": "string",
+        "description": "arXiv ID 或 URL，如 1706.03762 或 https://arxiv.org/abs/1706.03762；指定时优先于 query"
+      },
+      "query": {
+        "type": "string",
+        "description": "搜索关键词或标题片段，如 'attention is all you need'"
+      },
+      "max_results": {
+        "type": "integer",
+        "description": "搜索返回条数",
+        "default": 3
+      }
+    },
+    "required": []
+  }
+}
