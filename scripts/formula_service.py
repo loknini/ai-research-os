@@ -17,7 +17,6 @@ import base64
 import requests
 from typing import Dict, Any, Optional, List
 from datetime import datetime
-from pathlib import Path
 
 if __package__ in (None, ""):
     print("请从项目根目录运行：python -m scripts.formula_service <action> [params]", file=sys.stderr)
@@ -186,44 +185,9 @@ async def get_formula_history(limit: int = 100, offset: int = 0, favorites_only:
 
 
 async def update_formula_record(record_id: str, updates: Dict[str, Any]) -> Optional[bool]:
-    """更新公式记录（同时校验空间归属，避免误改他人数据）。"""
-    field_mapping = {
-        "latex_code": "latex_code",
-        "latexCode": "latex_code",
-        "is_favorite": "is_favorite",
-        "isFavorite": "is_favorite",
-        "tags": "tags",
-        "note": "note",
-    }
-    normalized: Dict[str, Any] = {}
-    for key, value in updates.items():
-        column = field_mapping.get(key)
-        if column:
-            normalized[column] = value
-    if not normalized:
-        return False
-
+    """使用共享仓储更新；保留 CLI 以 None 表示存储失败的约定。"""
     try:
-        async def _do_update() -> bool:
-            async with database.get_db(busy_timeout_ms=30000) as conn:
-                clauses = []
-                values = []
-                for column, value in normalized.items():
-                    if column == "tags":
-                        value = json.dumps(value, ensure_ascii=False)
-                    elif column == "is_favorite":
-                        value = 1 if value else 0
-                    clauses.append(f"{column} = ?")
-                    values.append(value)
-                values.extend([record_id, SPACE_ID])
-                cur = await conn.execute(
-                    f"UPDATE formula_history SET {', '.join(clauses)} WHERE id = ? AND space_id = ?",
-                    values,
-                )
-                return cur.rowcount > 0
-        # 子进程默认 5s 锁超时 + 零重试：机器满载（如索引重活）时误报失败。
-        # 与主库 with_busy_retry 同策略。
-        return await database.with_busy_retry(_do_update, what="formula-update")
+        return await database.update_formula_history_record(record_id, updates, space_id=SPACE_ID)
     except Exception as e:
         print(f"Update formula record error: {e}", file=sys.stderr)
         return None
@@ -232,14 +196,7 @@ async def update_formula_record(record_id: str, updates: Dict[str, Any]) -> Opti
 async def delete_formula_record(record_id: str) -> Optional[bool]:
     """删除公式记录（同时校验空间归属）。"""
     try:
-        async def _do_delete() -> bool:
-            async with database.get_db(busy_timeout_ms=30000) as conn:
-                cur = await conn.execute(
-                    "DELETE FROM formula_history WHERE id = ? AND space_id = ?",
-                    (record_id, SPACE_ID)
-                )
-                return cur.rowcount > 0
-        return await database.with_busy_retry(_do_delete, what="formula-delete")
+        return await database.delete_formula_history_record(record_id, space_id=SPACE_ID)
     except Exception as e:
         print(f"Delete formula record error: {e}", file=sys.stderr)
         return None
@@ -332,6 +289,8 @@ async def _run_cli() -> None:
         try:
             updates = json.loads(sys.argv[3])
         except json.JSONDecodeError:
+            updates = None
+        if not isinstance(updates, dict):
             print(json.dumps({"success": False, "error": "Invalid JSON updates"}))
             sys.exit(1)
         ok = await update_formula_record(record_id, updates)

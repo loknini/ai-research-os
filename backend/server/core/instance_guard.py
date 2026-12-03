@@ -1,14 +1,14 @@
 """跨端口重复后端实例检测（心跳文件）。
 
-背景：start.ps1 只能发现**同端口**残留；两个不同端口的后端共享同一 SQLite
-会造成慢性锁竞争（reindex 500 的事故根因）。本模块用心跳文件做跨端口可见性：
+两个不同端口的后端共享同一 SQLite 会造成慢性锁竞争（reindex 500 的事故根因）。
+Windows 启动器结合端口检查和本模块的心跳记录识别重复实例：
 
 * 每个 uvicorn supervisor（worker 的 ppid 即 supervisor pid）在 lifespan 启动时
   登记并每 30s 刷新一次心跳；同 supervisor 的 workers 共用一条记录；
 * 判定死亡双条件（满足任一即修剪）：心跳超 120s 未更新，或记录的 pid 已不存在
   —— 重启场景（旧 supervisor 刚被杀、心跳仍新鲜）靠 pid 存活校验消除误报；
 * 发现同 DB 下有**其它 supervisor** 的新鲜心跳 → lifespan 打 ERROR 日志，
-  ``/api/healthz`` 暴露 ``siblingInstances``，start.ps1 预检直接 abort。
+  ``/api/healthz`` 暴露 ``siblingInstances``，start.bat 预检直接 abort。
 
 只做可见性 + 启动期拦截，不做强制单例（避免误杀合法场景）；文件原子写
 （tmp + replace），多进程并发安全。

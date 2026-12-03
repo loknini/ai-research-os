@@ -1,6 +1,6 @@
 # 部署与运维
 
-> 版本以 `docs/_meta.json` 为准；核对日期：2026-09-02。
+> 本页命令从仓库根目录执行，项目版本见[元数据](./_meta.json)。
 
 ---
 
@@ -8,8 +8,8 @@
 
 | 工具 | 版本 | 必需 |
 |---|---|---|
-| Python | ≥ 3.10（实测 3.12 / 3.13） | 是 |
-| Node.js | ≥ 22 | 是（仅前端） |
+| Python | CI 使用 3.12 | 是 |
+| Node.js | 推荐 22.3 或更高的 Node 22（CI 使用 Node 22）；PDF.js 也支持 20.16 起的 Node 20 | 构建或运行开发前端时需要 |
 | Git | 任意 | 使用 Git 项目或新建受管理研发项目时需要；普通目录副本模式可不用 |
 
 后端直接依赖共 12 个包（`backend/requirements.txt`）：
@@ -29,7 +29,7 @@ PyMuPDF>=1.24           faiss-cpu==1.15.0     numpy>=1.25,<3
 
 ### 研发工作区安全边界
 
-研发运行写入 `data/dev_workspaces/<space>/<run>/`。Git 项目必须先保持工作区干净，普通目录应用前会核对源文件哈希；Agent 不会自动 push，也不会在完成时自动应用。执行层使用参数数组与命令白名单，不支持任意 shell、联网或自动安装依赖。它不是容器级沙箱，因此只应绑定操作者明确授权的项目目录；高风险或不可信代码仍应在独立虚拟机/容器中运行。
+研发运行写入 `data/dev_workspaces/<space>/<run>/`。Git 项目需要干净的工作区，普通目录应用变更前会核对源文件哈希。操作者显式应用变更并决定是否 push。执行器只接受白名单中的验证命令，通过参数数组启动子进程。项目中的测试和 npm 脚本继承宿主进程的文件与网络权限，依赖需事先安装。运行不可信项目时应使用单独的虚拟机或容器。
 
 ---
 
@@ -39,15 +39,19 @@ PyMuPDF>=1.24           faiss-cpu==1.15.0     numpy>=1.25,<3
 
 ```powershell
 # Windows
-.\start.ps1                      # 后端 :8000 + 前端 :5173；默认后台运行且不弹新终端
-.\start.ps1 -SkipFrontend        # 仅后端
-.\start.ps1 -SkipBackend         # 仅前端
-.\start.ps1 -SkipLLM             # 跳过 LLM 可用性校验
-.\start.ps1 -ApiPort 9000        # 自定义后端端口
-.\start.ps1 -ApiWorkers 4        # 交互模式可指定；Windows 后台模式固定单 worker
-.\start.ps1 -DataDir D:\Sync\airos-data   # 覆盖数据目录
-.\start.ps1 -ShowTerminals         # 调试时为前后端分别打开可见终端
+.\start.bat                      # 后端 :8000 + 前端 :5173；默认后台运行且不弹新终端
+.\start.bat -SkipFrontend        # 仅后端
+.\start.bat -SkipBackend         # 仅前端
+.\start.bat --help               # 查看全部启动选项
+.\start.bat -ApiPort 9000        # 自定义后端端口
+.\start.bat -ApiWorkers 4        # 交互模式可指定；Windows 后台模式固定单 worker
+.\start.bat -DataDir "$HOME\Sync\airos-data"   # 覆盖数据目录
+.\start.bat -ShowTerminals         # 调试时为前后端分别打开可见终端
+.\stop.bat                       # 停止服务
+.\stop.bat -LogDir ".\logs-local" # 启动时使用了自定义日志目录的示例
 ```
+
+Windows 后台模式会把进程和实际端口记在日志目录下的 `state/`。前端端口已被占用时，启动器会显示改用的端口。停止时使用与启动时相同的 `-LogDir` 即可。
 
 ```bash
 # Linux / macOS
@@ -70,7 +74,7 @@ cd frontend && npm install && npm run dev
 
 开发态访问 `http://localhost:5173`（`/api` 经 Vite 代理转 `:8000`）。
 
-### 2.3 生产部署（单进程托管）
+### 2.3 生产部署（后端托管静态前端）
 
 ```bash
 cd frontend && npm run build      # 产出 frontend/dist
@@ -93,20 +97,20 @@ cd .. && python -m uvicorn backend.server.main:app --host 0.0.0.0 --port 8000 --
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `LLM_BASE_URL` | `""` | **必须含 `/v1`**（OpenAI SDK 风格） |
+| `LLM_BASE_URL` | `""` | 填写服务商给出的 API 根地址，保留其版本前缀，如 `/v1` 或 `/api/paas/v4` |
 | `LLM_API_KEY` | `""` | |
 | `LLM_MODEL` | `""` | |
 | `LLM_TEMPERATURE` | `0.7` | |
 | `LLM_MAX_TOKENS` | `4000` | |
 | `LLM_TIMEOUT` | `120` | 秒 |
 | `LLM_HTTP_PATH` | `/chat/completions` | 与 base 拼接成最终 endpoint |
-| `CONTEXT_TOKEN_LIMIT` | `16000` | Chat 上下文压缩阈值（`backend/server/context.py:24`） |
+| `CONTEXT_TOKEN_LIMIT` | `512000` | 读取模型配置失败时的回退值。Chat 在模块初始化时按配置模型的 contextWindow 设置预算 |
 | `AGENT_CONTEXT_TOKEN_LIMIT` | `24000` | Agent 角色内上下文阈值（实现位于 `backend/server/agents/service.py`） |
 | `AGENT_CONTEXT_KEEP_LAST` | `6` | Agent 保留末尾消息数 |
 | `DB_PATH` | 无 | 直接指定 DB 文件，优先级高于 `DATA_DIR` |
 | `DATA_DIR` | `<项目根>/data` | 数据目录，脚本与文件归档均以此为根 |
-| `APP_HOST` | `0.0.0.0` | |
-| `APP_PORT` | `8000` | |
+| `APP_HOST` | `0.0.0.0` | 供启动时生成管理接口的安全提示；设置 uvicorn 实际监听地址使用 `--host` |
+| `APP_PORT` | `8000` | 实例登记的备用端口值；设置实际监听端口使用 `--port` |
 | `ADMIN_TOKEN` | `""` | 远程系统管理令牌；本机免令牌，远程设置/备份/SwanLab/Skills 必须提供 |
 | `CORS_ORIGINS` | `*` | 逗号分隔；为 `*` 时自动关闭 credentials |
 | `LOG_DIR` | `<项目根>/logs` | 长期日志目录；相对路径以项目根解析 |
@@ -116,21 +120,21 @@ cd .. && python -m uvicorn backend.server.main:app --host 0.0.0.0 --port 8000 --
 
 ### 3.3 LLM 配置（三选一）
 
-**方式 A — 界面配置（推荐）**：「设置 → LLM API 配置」填 Base URL / API Key，点「获取模型」拉列表选模型，保存。配置会热生效并 upsert 写进项目根 `.env`。
+**方式 A — 界面配置（推荐）**：「设置 → LLM API 配置」填 Base URL / API Key，点「获取模型」拉列表选模型，保存。保存写入 SQLite 的 `global_config` 并更新根目录 `.env` 冷备。当前 Worker 立即刷新，其他 Worker 在 5 秒缓存过期后的下次读配置时更新。
 
-**方式 B — 编辑 `.env`**，重启后端。
+**方式 B — 编辑根目录 `.env`**，重启后端读取。已在界面保存的 LLM 配置以数据库为准。
 
-**方式 C — 环境变量**，启动前 export。
+**方式 C — 环境变量**，启动前设置。数据库尚无对应配置时，启动环境和 `.env` 提供默认值。
 
 预设参考（`backend/.env.example` 内已列）：
 
 | 提供方 | Base URL | 备注 |
 |---|---|---|
-| 硅基流动 | `https://api.siliconflow.cn/v1` | 有免费额度 |
-| 智谱 BigModel | `https://open.bigmodel.cn/api/paas/v4` | `glm-4-flash` 免费 |
-| Ollama | `http://localhost:11434/v1` | 完全离线，key 填 `ollama` |
+| 硅基流动 | `https://api.siliconflow.cn/v1` | OpenAI 兼容端点 |
+| 智谱 BigModel | `https://open.bigmodel.cn/api/paas/v4` | 使用服务商的 v4 路径 |
+| Ollama | `http://localhost:11434/v1` | 本机服务，key 可填 `ollama` |
 
-> **多 worker 下改配置只有当前 worker 热生效**，其余 worker 靠 `.env` 在重启后对齐。生产环境改完 LLM 配置请重启服务。
+
 
 ### 3.4 Obsidian 服务端目录选择
 
@@ -150,7 +154,7 @@ Knowledge Hub 的“添加 Vault”浏览的是**后端所在机器**的目录�
 
 ## 4. 多人内网使用
 
-1. 后端以 `APP_HOST=0.0.0.0` 启动；Windows 后台脚本固定单 worker，Linux/macOS 或交互式手动启动可按容量开 `--workers N`。
+1. 生产部署要从内网直接访问后端，请用 `python -m uvicorn backend.server.main:app --host 0.0.0.0 --port 8000`。开发部署可通过 Vite 在局域网提供前端并代理到本机后端。
 2. 同事访问 `http://<你的内网IP>:8000`（生产态）或 `:5173`（开发态，Vite 已 `host: true`）。
 3. 首屏 `SpaceGate` 要求每人填写自己的**空间口令**（≥ 4 字符），此后所有数据按空间隔离。
 4. 需要协作时，用顶栏空间指示器的「分享」生成 `?space=xxx` 链接发给对方，对方打开即自动进入同一空间。
@@ -167,14 +171,14 @@ Knowledge Hub 的“添加 Vault”浏览的是**后端所在机器**的目录�
 
 ## 5. 数据备份与多设备同步
 
-所有数据都在 `DATA_DIR`（默认 `<项目根>/data`），含 SQLite 库 `ai_research_os.db` 与 PDF / 记忆等文件。
+默认情况下 SQLite、归档 PDF 和记忆文件均位于 `DATA_DIR`。配置 `DB_PATH` 后数据库可能位于该目录外。Obsidian Vault 和绑定的源代码项目由各自目录管理，另行备份。
 
 ### 5.1 方式一：数据目录指向同步盘（日常双设备首选）
 
 后端通过 `DATA_DIR` 定位数据目录，目录不存在时自动建库建表，**无需改代码**：
 
 ```powershell
-.\start.ps1 -DataDir D:\Sync\airos-data
+.\start.bat -DataDir "$HOME\Sync\airos-data"
 ```
 
 ```bash
@@ -209,7 +213,7 @@ curl -X POST http://localhost:8000/api/backup/import -F "file=@airos-backup.zip"
 
 ### 5.3 方式三：直接拷贝
 
-停掉服务后整个 `data/` 目录拷走即可。WAL 模式下注意一并拷贝 `-wal` / `-shm` 文件，或先正常关闭服务让 WAL checkpoint 完成。
+停掉服务后复制实际使用的 `DATA_DIR`，若数据库通过 `DB_PATH` 指向其他位置，还需复制该数据库。WAL 模式下注意一并拷贝 `-wal` / `-shm` 文件，或先正常关闭服务让 WAL checkpoint 完成。
 
 ---
 
@@ -218,17 +222,16 @@ curl -X POST http://localhost:8000/api/backup/import -F "file=@airos-backup.zip"
 | 症状 | 排查方向 |
 |---|---|
 | 前端一直显示「离线」 | `curl http://localhost:8000/api/healthz`；检查后端是否起了、端口是否被占；Vite 代理目标 `VITE_API_TARGET` 是否正确 |
-| 所有接口返回 400 `SPACE_REQUIRED` | 未填空间口令或口令 < 4 字符。清 localStorage 的 `ai-research-os-storage` 重新填 |
+| 空间接口返回 400 `HTTP_ERROR`，提示缺少或过短的 `X-Space-Key` | 从界面退出当前空间并填写至少 4 个字符的口令。直接调用 API 时检查请求头 |
 | Chat / 总结报 LLM 错误 | `curl http://localhost:8000/api/llm/status`；用「设置 → 测试连接」看具体 401/403/404/429 诊断 |
 | `web_search` 所有检索源超时 | 查看 `app.<PID>.log` 中的 `skill.attempt`。确认代理端口确实在监听且同时配置 HTTP/HTTPS 代理；国内网络建议配置 `BOCHA_API_KEY`，避免只依赖 DuckDuckGo/Wikipedia |
-| LLM 返回 404 | **Base URL 与 path 拼接重复**。确认 Base URL 自带 `/v1`，`LLM_HTTP_PATH` 只是 `/chat/completions` |
-| 改了 LLM 配置不生效 | 多 worker 下只有一个 worker 热更新。重启服务 |
+| LLM 返回 404 | **Base URL 与 path 拼接重复**。确认 Base URL 使用供应商的版本前缀，`LLM_HTTP_PATH` 只是 `/chat/completions` |
+| 改了 LLM 配置不生效 | 确认设置保存成功并检查当前有效配置；其他 Worker 缓存最多 5 秒。手工改环境文件时留意数据库配置优先级 |
 | `database is locked` | 检查是否两个进程/两台机器同时写同一个库；确认 WAL 生效（`PRAGMA journal_mode` 应为 wal） |
 | Cron 任务没触发 | 检查 5 字段表达式或 daily/weekly/hourly；查看任务的 `enabled` / `nextRun` 与 `/api/cron/jobs/{id}/history`。多 Worker 使用旧 `next_run` 原子领取，某个 Worker 未领取通常表示另一个 Worker 已推进该次计划 |
 | 手动 Cron 看似未改变计划时间 | 这是预期语义：立即执行会更新 `lastRun/runCount` 并写历史，但不推进原 `nextRun` |
 | Agent run 卡在 running | 查 `agent_run_events` 最后一条事件；LLM 超时（默认 120s）会让阶段长时间无输出；可调 `POST /runs/{id}/cancel` |
-| 中文乱码（PowerShell） | `.ps1` 必须是 **UTF-8 with BOM**，脚本头部需有 `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8` |
-| PDF 预览空白 | pdf worker 走 cdnjs CDN，内网/离线不可用。需自托管 worker 文件 |
+| PDF 预览空白 | 检查同源 `/pdf.worker.min.mjs` 是否返回 200；在 `frontend/` 执行 `npm run postinstall` 复制匹配版本的 worker，生产部署随后重新构建 |
 | 字体不对 | Google Fonts CDN 不可达，回退系统字体。离线需自托管 Manrope / Space Grotesk |
 | 前端类型报错 | `cd frontend && npx tsc --noEmit` 看完整错误；本项目 `strict` + `noUnusedLocals` 全开 |
 
@@ -258,7 +261,7 @@ logs/
 ```
 
 - `<PID>` 隔离多 Worker 写入，避免 Windows 多进程竞争同一个轮转文件。
-- `stop.ps1` 和 `start.sh` 停止服务后会把已退出 Worker 日志按日期归档。
+- `stop.bat` 和 `start.sh` 停止服务后会把已退出 Worker 的日志按日期归档。
 - 启动时先迁移旧平铺日志，再按 `LOG_RETENTION_DAYS` 和 `LOG_MAX_FILES` 双重清理；活跃日志始终受保护。
 - pytest 共享夹具为每个复杂回归创建临时 `DATA_DIR/LOG_DIR`，子进程结束后自动删除，不污染正式日志。
 - FastAPI lifespan 在退出时会停止并等待 Cron、研发协调器、RAG dispatcher 与实例心跳，确保数据库工作线程不会在事件循环关闭后继续回调。
@@ -297,9 +300,10 @@ pytest -m core
 pytest
 
 # 查看套件，不执行；或按领域定位
+python -m scripts.gen_docs_meta --check
 pytest --collect-only
 pytest tests/backend/chat
-pytest tests/backend/rag/test_vectors.py
+pytest tests/backend/rag/test_faiss.py
 
 # Python 语法与完整后端测试
 python -m compileall -q backend scripts tests
@@ -313,7 +317,7 @@ npm run build
 Pop-Location
 ```
 
-pytest 在 `tests/backend/` 发现 15 个领域测试模块。共享夹具为复杂回归启动独立 Python 子进程，避免 `DATA_DIR`、logging handler、模块缓存和环境变量跨测试泄漏，并把退出码为 0 的后台线程/事件循环异常判为失败。读取真实业务数据的人工排障脚本位于 `tests/diagnostics/`，文件名不符合 pytest 收集规则，不会进入自动回归。`python -m tests.diagnostics.check_notes_bagel` 会读取当前 `DATA_DIR` 对应的真实数据库，仅用于人工确认 BAGEL 笔记是否存在，不能作为测试结果。
+pytest 从 `tests/backend/` 收集分领域的回归测试。共享夹具为复杂回归启动独立 Python 子进程，避免 `DATA_DIR`、logging handler、模块缓存和环境变量跨测试泄漏，并把退出码为 0 的后台线程/事件循环异常判为失败。
 
 前端历史上的 SSE、Markdown 表格和专家团队静态 QA 已迁入 `frontend/src/**/*.test.ts(x)`，由 Vitest 统一发现；`scripts/` 不再保留游离的 `qa_verify_*` 入口。
 
@@ -367,7 +371,7 @@ PDF 正文重建规则为 `paragraph-source-v3`，版面规则为 `layout-v1`：
 PowerShell（DATA_DIR / DB_PATH 自定义部署需使用实际数据库路径）：
 
 ```powershell
-.\stop.ps1
+.\stop.bat
 # 尚未卸载旧 sqlite-vec 的环境中；只删除可再生成的向量投影。
 @'
 import sqlite3
@@ -387,7 +391,7 @@ with sqlite3.connect(path) as conn:
 .venv\Scripts\python.exe -m scripts.build_faiss_index
 .venv\Scripts\python.exe -m pip uninstall -y sqlite-vec
 .venv\Scripts\python.exe -m pip check
-.\start.ps1
+.\start.bat
 ```
 
 已经提前卸载旧扩展的用户，可在独立临时维护环境安装旧 sqlite-vec 完成 DROP，

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# AI-Research-OS 启动脚本（macOS / Linux 版，镜像 start.ps1）
+# AI-Research-OS 启动脚本（macOS / Linux 版，镜像 start.bat）
 #
 # 用法:
 #   ./start.sh                                # 启动 FastAPI 后端 + 前端开发服务器
@@ -12,7 +12,7 @@
 #   ./start.sh --restart                     # 重启模式：结束后端+前端（如正在运行）后重新启动
 #
 # 说明:
-#   - 与 Windows 版 start.ps1 行为对齐；兼容 bash 3.2（macOS 默认 /bin/bash）。
+#   - 与 Windows 版 start.bat 行为对齐；兼容 bash 3.2（macOS 默认 /bin/bash）。
 #   - 仅使用 POSIX + bash 3.2 特性（无关联数组 / readarray / bash4 专属语法）。
 #   - FastAPI 后端（uvicorn backend.server.main:app）为核心，默认启动。
 #   - 后端以多 worker 进程运行（--workers N，默认 min(CPU, 4)），提升并发与健壮性；
@@ -386,7 +386,7 @@ echo ""
 echo "提示:"
 echo "  - 配置 LLM：打开前端「设置 -> LLM API 配置」填写"
 echo "  - 数据备份与迁移：打开前端「设置 -> 数据备份与迁移」卡片"
-echo "  - 查看设计文档: $PROJECT_DIR/docs/SYSTEM-DESIGN.md"
+echo "  - 项目文档见 $PROJECT_DIR/docs/README.md"
 echo "  - 统一查看日志: $VENV_PYTHON -m scripts.log_view --kind all --follow"
 echo "  - 按 Ctrl+C 停止所有服务（会清理后端 / 前端进程）"
 echo ""

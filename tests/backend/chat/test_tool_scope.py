@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib
+import io
 import json
 
 import pytest
@@ -13,6 +14,73 @@ pytestmark = [pytest.mark.fast, pytest.mark.core]
 def _events(body: str) -> list[dict]:
     return [json.loads(line[6:]) for line in body.splitlines()
             if line.startswith("data: ") and line != "data: [DONE]"]
+
+
+def test_tool_arguments_require_an_object():
+    from backend.server.tool_calls import parse_tool_arguments
+
+    assert parse_tool_arguments({}) == {}
+    assert parse_tool_arguments('{"count": 0}') == {"count": 0}
+    for raw in (None, [], 0, False, "", "   ", "{", "[]", "null", "0", '"{}"'):
+        assert parse_tool_arguments(raw) is None
+
+
+@pytest.mark.parametrize("entry", ["chat", "agent", "cli"])
+def test_invalid_tool_arguments_skip_execution_and_pair_results(entry, app_client, monkeypatch):
+    from backend.server import llm, tool_registry
+    from backend.server.agents import service as agent
+    from scripts import chat_agent_stream
+
+    requests = []
+    executed = []
+
+    def stats(params, space_id=None):
+        executed.append(params)
+        return {"success": True}
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("invalid arguments reached the write tool")
+
+    def respond(request, timeout=None):
+        requests.append(json.loads(request.data))
+        if len(requests) == 1:
+            calls = [
+                {"index": i, "id": call_id, "function": {"name": name, "arguments": raw}}
+                for i, (call_id, name, raw) in enumerate([
+                    ("nested", "create_note", '"{}"'), ("broken", "create_note", "{"), ("valid", "get_stats", "{}"),
+                ])
+            ]
+            delta = {"tool_calls": calls}
+        else:
+            delta = {"content": "完成。"}
+        packet = json.dumps({"choices": [{"delta": delta}]})
+        return io.BytesIO(f"data: {packet}\ndata: [DONE]\n".encode())
+
+    monkeypatch.setattr(llm.llm_client, "_eff", lambda: {"baseUrl": "http://example.test/v1"})
+    monkeypatch.setattr(llm.urllib.request, "urlopen", respond)
+    monkeypatch.setattr(tool_registry.get_spec("create_note"), "handler", unexpected_write)
+    monkeypatch.setattr(tool_registry.get_spec("get_stats"), "handler", stats)
+    if entry == "chat":
+        response = app_client.post("/api/chat/completions", headers={"X-Space-Key": "qa-scope"},
+                                   json={"message": "查询统计"})
+        assert response.status_code == 200
+        assert [e["tool"] for e in _events(response.text) if e["type"] == "tool_start"] == ["get_stats"]
+    elif entry == "agent":
+        events = list(agent.run_role("qa", "查询统计", "qa-scope", approval_mode="strict", node_spec={
+            "name": "统计", "systemPrompt": "使用工具", "allowedTools": ["create_note", "get_stats"],
+        }))
+        assert not any(e["type"] == "__approval_required" for e in events)
+    else:
+        chat_agent_stream.stream_chat([{"role": "user", "content": "查询统计"}])
+
+    assert executed == [{}]
+    assert len(requests) == 2
+    messages = requests[1]["messages"]
+    calls = next(m["tool_calls"] for m in messages if m.get("tool_calls"))
+    assert [c["function"]["arguments"] for c in calls] == ['"{}"', "{", "{}"]
+    results = {m["tool_call_id"]: json.loads(m["content"]) for m in messages if m["role"] == "tool"}
+    assert results["nested"]["error"] == results["broken"]["error"] == "INVALID_TOOL_ARGUMENTS"
+    assert results["valid"]["success"] is True
 
 
 def test_chat_catalog_refresh_and_execution_boundary(isolated_runtime, monkeypatch):

@@ -39,7 +39,7 @@ export default function ChatHub() {
         editingId={editingId}
         editTitle={editTitle}
         activeMenuId={activeMenuId}
-        onNewConversation={createNewConversation}
+        onNewConversation={() => void createNewConversation()}
         onSelectConversation={setCurrentConversationId}
         onContextMenu={setContextMenu}
         onActiveMenuChange={setActiveMenuId}

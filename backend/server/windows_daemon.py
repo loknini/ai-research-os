@@ -2,7 +2,7 @@
 
 常规 Uvicorn CLI 把 ``SIGINT``、``SIGBREAK`` 视为关闭请求，这适合交互终端；但
 Windows IDE 任务运行器即使隐藏窗口，也可能向后代进程发送控制台事件。因此通过
-``start.ps1`` 分离启动时会忽略这两个控制台信号，只保留 Uvicorn 的非控制台终止处理。
+``start.bat`` 分离启动时会忽略这两个控制台信号，只保留 Uvicorn 的非控制台终止处理。
 
 该入口有意使用单 Worker。Uvicorn 的 Windows 多进程监管器会转换并向子 Worker
 重播控制台信号；单异步 Worker 既避免信号扩散，也减少不必要的 SQLite 写锁竞争。

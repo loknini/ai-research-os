@@ -4,13 +4,14 @@
 
 当前版本：**0.5.0**
 
-0.5.0 新增实际 Agent 研发工作区：软件研发团队会在 Git worktree 或受控目录副本中分析、写代码、运行 Python/Node 验证并审查，用户确认差异后才应用到原项目。专家团队卡片可直接跳到适用 Hub；右下角 AI 助手现已与 Chat Hub 共享真实 LLM 会话。
+软件研发团队在 Git worktree 或受控目录副本中修改代码、运行测试并审查，用户确认差异后才应用到原项目。聊天支持会话专家、技能、图片与 PDF 附件。完整聊天页与其他页面的悬浮助手共享会话。
 
-AI-Research-OS 把论文管理、任务追踪、知识沉淀、实验管理与 AI 辅助软件开发整合到一个工作台中。你可以用它抓取并总结 arXiv 论文、管理研究任务、记录 Markdown 笔记、追踪 SwanLab 实验、对本地文档做 RAG 问答，并用 Multi-Agent 把「想法」拆解成可执行的开发计划，还能用 Cron 定时调度这一切。
+AI-Research-OS 把论文管理、任务追踪、知识沉淀、实验管理与 AI 辅助软件开发整合到一个工作台中。你可以抓取并总结 arXiv 论文、管理研究任务、记录 Markdown 笔记、查询本地文档，或让专家团队把想法拆解成开发计划。Cron 支持定时执行命令、Agent 任务和 arXiv 抓取。
 
 **三条设计硬约束**
-- **本地优先**：核心功能只依赖 Node + Python + SQLite，不绑定任何外部服务。
-- **零重依赖**：LLM 走 `urllib` 自研客户端，不引入 `openai` SDK。
+
+- **本地优先**：任务、项目、论文记录和笔记保存在本机 SQLite 与文件系统中。
+- **LLM 客户端**：使用 Python 标准库 `urllib` 调用兼容端点。PDF 解析和向量检索另有运行依赖。
 - **不登录多人可用**：靠 space-key 软隔离，内网共享同一部署。
 
 ---
@@ -26,7 +27,8 @@ AI-Research-OS 把论文管理、任务追踪、知识沉淀、实验管理与 A
 | **论文中心** | 论文抓取 / 管理 / 总结 | arXiv 自动抓取、AI 中文总结、PDF 在线预览、标签系统、**BibTeX 引用生成**、引用工具（Citation Hub） |
 | **知识库** | 研究笔记管理 | Markdown 编辑器、版本历史对比恢复、**公式 OCR 工具**、Obsidian 联动 |
 | **专家团队** | 多角色 Agent 编排 | 可视化静态 DAG、固定研发流程、角色模板、导入导出、明确“去使用”入口 |
-| **研发实验** | 实际软件研发 + 实验追踪 | **隔离代码工作区**、自动实现/测试/审查、差异显式应用、SwanLab 实验对比 |
+| **研发实验** | 软件研发与实验视图 | **隔离代码工作区**、自动实现/测试/审查、差异显式应用；SwanLab 同步的已知限制见下方配置说明 |
+| **运行历史** | 后台 Agent 运行 | 进度、审批决策、消息回放 |
 | **设置** | 全局配置与数据管理 | LLM 连接、集成服务、**RAG 索引源管理**、数据备份迁移、Skill 管理 |
 
 ### 工具（Cmd+K 命令面板，不占一级导航）
@@ -36,16 +38,15 @@ AI-Research-OS 把论文管理、任务追踪、知识沉淀、实验管理与 A
 | 公式识别 | 图片公式 → LaTeX，历史收藏 |
 | 引用生成 | 引用检索 → BibTeX / 标准格式 |
 | 任务清单 | 独立待办视图（数据与仪表盘/论文联动） |
-| 运行历史 | 后台 Agent 运行记录、时间线、审批/回放 |
 | 定时任务 | Cron 调度：定时跑命令 / Agent / arXiv 抓取 |
 
 ### 全局能力
 
 - ⌨️ **命令面板**：`Ctrl / Cmd + K` 唤起，无输入时浏览分组命令，有输入时跨 Hub 实时搜索（论文 / 任务 / 项目 / 笔记 / 实验）
-- 💬 **悬浮 ChatPanel**：右下角常驻 AI 助手
-- 🗂️ **版本历史**：论文 / 笔记 / 项目修改自动留痕，可对比、可回滚
-- 🤖 **Agent 工程能力（v0.3）**：**工具审批**（safe / sensitive / dangerous 三级策略 + 前端审批卡片）、**可重放日志**（每轮模型实际看到的消息序列落库，可回放）、**上下文管理**（超预算自动 LLM 摘要压缩，不切断 tool 配对）、**插件化工具**（`backend/server/tools/` 新增工具零改动主循环）
-- 📚 **RAG 文档检索**：把 PDF / 文本索引进本地向量库（复用 LLM 的 `/v1/embeddings`），Chat 里开「RAG 问答」即可基于你自己的资料回答并标注引用
+- 💬 **悬浮 ChatPanel**：在完整聊天页以外的页面继续同一会话
+- 🗂️ **版本历史**：笔记和任务更新时保存版本，可对比并恢复记录。
+- 🤖 **Agent 运行与调试**：**工具审批**（safe / sensitive / dangerous 三级策略 + 前端审批卡片）、**可重放日志**（每轮模型实际看到的消息序列落库，可回放）、**上下文管理**（超预算自动 LLM 摘要压缩，不切断 tool 配对）、**插件化工具**（`backend/server/tools/` 新增工具零改动主循环）
+- 📚 **RAG 文档检索**：为 PDF、Markdown 和文本建立本地索引，可配置 API 或本地嵌入模型，支持关键词检索。在 Chat 开启「知识增强」后，可查看引用片段与原文位置
 - ⏰ **Cron 定时调度**：`command` / `agent_run` / `arxiv_fetch` 三种任务，自研零依赖解析器；到期领取与推进 `next_run` 由单条原子 SQL 完成，多 worker 不重复执行
 - 🔐 **space-key 软隔离**：内网多人共享同一服务时，按空间密钥隔离数据，无需登录（见下方「多人 / 内网使用」）
 
@@ -56,8 +57,9 @@ AI-Research-OS 把论文管理、任务追踪、知识沉淀、实验管理与 A
 ```
 ┌──────────────────────────────────────────────────────────┐
 │               前端层 (React 18 + TypeScript + Vite)         │
-│   仪表盘 · AI助手 · 论文中心 · 专家团队 · 知识库 · 研发实验  │
-│   + Cmd+K 命令面板（工具命令：公式/引用/任务/运行历史/Cron）  │
+│   仪表盘 · AI 助手 · 论文中心 · 专家团队 · 知识库             │
+│   研发实验 · 运行历史 · 设置                                   │
+│   Cmd+K 工具命令：公式 / 引用 / 任务 / Cron                    │
 │   开发态: vite dev(:5173) 通过 proxy 把 /api 转发到后端      │
 │   生产态: npm run build → dist/ 由后端直接静态托管           │
 └───────────────────────────┬──────────────────────────────┘
@@ -80,7 +82,7 @@ AI-Research-OS 把论文管理、任务追踪、知识沉淀、实验管理与 A
 │  agents/ · development/ · rag/ · services/                 │
 │  scripts/database.py · db/repos · fetch_arxiv.py           │
 │  swanlab_*.py · formula_service.py · citation_service.py   │
-│  obsidian_service.py · citation_service.py（业务脚本）     │
+│  obsidian_service.py（Obsidian Vault 扫描与读取）          │
 └──────────┬───────────────────────────────┬───────────────┘
            │ SQLite (WAL)                   │ 可选外部 LLM / 服务
            ▼                                ▼
@@ -89,13 +91,9 @@ AI-Research-OS 把论文管理、任务追踪、知识沉淀、实验管理与 A
                                    SwanLab (实验数据) · 博查/维基 (web_search)
 ```
 
-**重要区分**
-- **核心功能**（论文 / 任务 / 项目 / 笔记 / 实验 / 版本 / 搜索 / Cron 的 command 任务）只依赖 `Node + Python + SQLite`，**不需要**任何外部服务即可运行。
-- **AI 功能**（论文 AI 总结、Chat Hub 对话、Multi-Agent 规划、RAG 索引与问答）需要一个 **OpenAI 兼容的 LLM 端点**（默认留空，需在「设置 → LLM API 配置」或 `.env` 中填写；可对接硅基流动 / 智谱 / Ollama 等任意兼容服务）。LLM 连接通过环境变量或 `.env` 配置，**不依赖 `openai` SDK**。
-- **实验功能**需要配置 **SwanLab** API Key。
-- 前端在 LLM 离线时会优雅降级（连接状态显示 Offline），不会崩溃。
+本地记录、搜索与实验数据管理可在未配置 LLM 时使用。抓取 arXiv 论文需要网络；论文 AI 总结、Chat 和 Agent 生成需要可用的模型端点。RAG 可单独完成索引和检索，启用带回答的知识增强时才需要生成模型。SwanLab 同步和 SimpleTex 公式 OCR 需要各自的凭据。
 
-> 更完整的架构、数据模型、API、LLM/Agent 设计与前端说明见 [`docs/`](./docs/README.md) 下的专门文档（含一页式 [`SYSTEM-DESIGN.md`](./docs/SYSTEM-DESIGN.md)）。
+架构和模块分工见[系统架构](./docs/ARCHITECTURE.md)，其他专题见[文档索引](./docs/README.md)。
 
 ---
 
@@ -105,8 +103,8 @@ AI-Research-OS 把论文管理、任务追踪、知识沉淀、实验管理与 A
 |------|------|
 | 前端 | React 18、TypeScript、Vite 5、TailwindCSS + shadcn/ui（源码内置）、Zustand、React Router v6 |
 | API 层 | **独立 FastAPI + uvicorn 后端（端口 8000）**；Windows 后台单 worker，交互启动及其它平台可多 worker；开发态前端经 `vite proxy` 转发 `/api` |
-| 后端脚本 | Python 3.10+（标准库为主 + 少量第三方库） |
-| LLM | 任意 OpenAI 兼容端点（urllib 客户端，零新增依赖；含 embeddings 用于 RAG） |
+| 后端脚本 | Python 3.10+（依赖见 `backend/requirements.txt`） |
+| LLM | 任意 OpenAI 兼容端点（`urllib` 客户端）；RAG 嵌入可单独配置 |
 | 存储 | SQLite（`data/ai_research_os.db`，WAL 模式）+ 文件系统，按 space-key 软隔离 |
 
 ---
@@ -115,15 +113,15 @@ AI-Research-OS 把论文管理、任务追踪、知识沉淀、实验管理与 A
 
 | 依赖 | 版本 | 说明 |
 |------|------|------|
-| **Node.js** | ≥ 18（推荐 20 LTS / 22） | 前端运行时与 Vite |
-| **Python** | ≥ 3.10 | 后端服务与脚本（启动脚本会自动创建 `.venv` 虚拟环境，不污染全局） |
+| **Node.js** | 推荐 Node 22（与 CI 一致） | 前端运行时与 Vite |
+| **Python** | ≥ 3.10，CI 使用 3.12 | 后端服务与脚本（启动脚本会自动创建 `.venv` 虚拟环境，不污染全局） |
 | **npm** | 随 Node 自带 | 安装前端依赖 |
 | 兼容 LLM 端点 | — | **仅 AI 功能需要**；默认留空，需在「设置 → LLM API 配置」中填写（硅基流动 / 智谱 / Ollama 等任意 OpenAI 兼容服务） |
-| SwanLab 账号 | — | **仅实验功能需要** |
-| 博查 Bocha Key | — | **仅 Agent 联网搜索需要**（不配置则自动降级 Wikipedia） |
+| SwanLab 账号 | — | **SwanLab 实验同步需要** |
+| 博查 Bocha Key | — | 选用博查搜索时需要；也支持 DuckDuckGo 和 Wikipedia |
 
-> Windows 用户建议使用 PowerShell 运行 `start.ps1`；macOS / Linux 用户使用 `start.sh` 或手动启动。
-> Python 后端依赖见 `backend/requirements.txt`：`fastapi`、`uvicorn[standard]`、`pydantic`、`pydantic-settings`、`python-dotenv`、`requests`、`python-multipart`、`aiosqlite`、`jsonschema`、`PyMuPDF`、`faiss-cpu`、`numpy`（**不含 `openai`**）。FAISS CPU 是默认向量检索引擎，启动脚本会执行原生索引增添与查询检查；SQLite 保留切片、向量真源及 FTS5，异常时支持有界内存的流式余弦降级。旧版升级步骤见 [运维文档](docs/OPERATIONS.md#faiss-迁移)。
+> Windows 可双击项目根目录的 `start.bat`，也可在命令提示符或 PowerShell 中运行。macOS / Linux 使用 `start.sh`。
+> Python 后端依赖见 `backend/requirements.txt`：`fastapi`、`uvicorn[standard]`、`pydantic`、`pydantic-settings`、`python-dotenv`、`requests`、`python-multipart`、`aiosqlite`、`jsonschema`、`PyMuPDF`、`faiss-cpu`、`numpy`。FAISS CPU 是默认向量检索引擎，启动脚本会执行原生索引增添与查询检查；SQLite 保留切片、向量真源及 FTS5，异常时支持有界内存的流式余弦降级。旧版升级步骤见 [运维文档](docs/OPERATIONS.md#faiss-迁移)。
 
 ---
 
@@ -132,14 +130,14 @@ AI-Research-OS 把论文管理、任务追踪、知识沉淀、实验管理与 A
 ### 1. 获取代码
 
 ```bash
-git clone <your-repo-url> ai-research-os
+git clone https://github.com/loknini/ai-research-os.git
 cd ai-research-os
 ```
 
 ### 2. 一键安装并启动（推荐，Windows）
 
 ```powershell
-.\start.ps1
+.\start.bat
 ```
 
 该脚本会自动完成：检查 Python → 创建项目内 `.venv` 虚拟环境 → 按 `backend/requirements.txt` 内容指纹同步后端依赖到 `.venv` → 安装前端依赖 → 创建数据目录 → 启动 FastAPI 后端（Windows 后台固定单 worker，规避 IDE 控制信号与 SQLite 写锁竞争）→ 启动前端开发服务器。requirements 变化或已安装包缺失时会自动补装，**无需手动装依赖**。
@@ -153,38 +151,38 @@ chmod +x start.sh
 
 ### 3. 手动安装（可选，想完全自己控制时）
 
-```bash
-# 前端依赖
-cd frontend
-npm install
+从仓库根目录运行，前端依赖按锁文件安装。下列第一组命令创建项目内 Python 虚拟环境。
 
-# 后端依赖（建议放进虚拟环境）
+```bash
+npm --prefix frontend ci
 python -m venv .venv
-# Windows: .venv\Scripts\activate
-source .venv/bin/activate
-pip install -r backend/requirements.txt
+```
+
+Windows PowerShell：
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
+```
+
+macOS / Linux：
+
+```bash
+.venv/bin/python -m pip install -r backend/requirements.txt
 ```
 
 ### 4. （可选）配置 LLM 以启用 AI 功能
 
-复制示例配置并按需修改：
+初次配置且仓库根目录尚无 `.env` 时，可复制示例并填写所需字段。
 
 ```bash
-cp backend/.env.example .env    # 复制到项目根目录
+cp -n backend/.env.example .env
 # 编辑 .env，设置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL
 ```
 
-- 默认 LLM 配置为空；推荐启动后在**前端「设置 → LLM API 配置」**中填写（支持硅基流动 / 智谱 / Ollama 等预设一键填充 + 测试连接 + 读取可用模型），保存即生效并写入 `.env`。
-- 也可直接编辑 `.env`（参考 `backend/.env.example` 中的四套预设：硅基流动 / 智谱 / Ollama / Agnes AI）。
+- 默认 LLM 配置为空；推荐启动后在**前端「设置 → LLM API 配置」**中填写。设置页支持测试连接和读取模型列表。保存时写入 SQLite 全局配置及根目录 `.env`，当前 worker 立即生效，其他 worker 最多约 5 秒后刷新。
+- 初次配置可直接编辑根目录 `.env`。设置页已保存的数据库值优先于环境配置；手工修改 `.env` 后需重启对应进程。
 
-### 5. 初始化数据目录
-
-```bash
-# 创建数据子目录（首次运行也会自动创建）
-mkdir -p data/papers/pdfs data/experiments data/software data/knowledge
-```
-
-SQLite 数据库会在后端首次启动时自动建表（`backend/server/db.py:init_db()`），无需手工初始化。
+首次启动时自动创建数据目录并执行 SQLite 迁移。默认数据库为 `data/ai_research_os.db`。
 
 ---
 
@@ -192,18 +190,19 @@ SQLite 数据库会在后端首次启动时自动建表（`backend/server/db.py:
 
 ### 方式一：一键启动脚本
 
-**Windows（PowerShell）**
+**Windows**（以下带注释的命令可在 PowerShell 中运行）
 
 ```powershell
-.\start.ps1                        # 后端 + 前端，默认后台运行且不弹新终端
-.\start.ps1 -SkipFrontend          # 仅启动后端
-.\start.ps1 -SkipBackend           # 仅启动前端（核心功能需另行提供 /api）
-.\start.ps1 -ApiPort 9000          # 自定义后端端口
-.\start.ps1 -ApiWorkers 4          # 交互模式可指定；Windows 后台模式为稳定性固定单 worker
-.\start.ps1 -DataDir D:\Sync\airos-data   # 数据目录指向同步盘（双设备单数据源）
-.\start.ps1 -ReuseBackend          # 端口已有健康后端实例时复用，不重启
-.\start.ps1 -ShowTerminals         # 调试时为前后端分别打开可见终端
-.\stop.ps1                         # 停止后台服务（按 pid 精准杀，无则按端口兜底）
+.\start.bat                        # 后端 + 前端，默认后台运行且不弹新终端
+.\start.bat -SkipFrontend          # 仅启动后端
+.\start.bat -SkipBackend           # 仅启动前端（核心功能需另行提供 /api）
+.\start.bat -ApiPort 9000          # 自定义后端端口
+.\start.bat -ApiWorkers 4          # 交互模式可指定；Windows 后台模式为稳定性固定单 worker
+.\start.bat -DataDir "..\airos-data" # 数据目录示例，相对仓库根目录
+.\start.bat -ReuseBackend          # 端口已有健康后端实例时复用，不重启
+.\start.bat -ShowTerminals         # 调试时为前后端分别打开可见终端
+.\stop.bat                         # 停止本项目的后台服务
+.\stop.bat -ApiPort 9000           # 使用自定义端口时与启动命令保持一致
 ```
 
 **macOS / Linux（bash）**
@@ -221,11 +220,14 @@ SQLite 数据库会在后端首次启动时自动建表（`backend/server/db.py:
 
 ### 方式二：手动启动（跨平台）
 
+下列命令从仓库根目录运行。文中的 `python` 指已安装项目依赖的解释器，Windows 可使用 `.venv\Scripts\python.exe`，macOS / Linux 可使用 `.venv/bin/python`。
+
 ```bash
 # 终端 1：启动 FastAPI 后端（多 worker，生产推荐不加 --reload）
-cd ai-research-os
+# 两个终端均从仓库根目录开始，后端使用已安装依赖的 Python 环境
 python -m uvicorn backend.server.main:app --host 0.0.0.0 --port 8000 --workers 4
-# 开发态可加 --reload；默认访问 http://localhost:8000 ；/api/healthz 检查健康
+# 开发时如需自动重载，将 --workers 4 替换为 --reload。
+# 后端健康检查：http://localhost:8000/api/healthz
 
 # 终端 2：启动前端（开发态，/api 经 vite proxy 转发到 :8000）
 cd frontend
@@ -233,7 +235,7 @@ npm run dev
 # 默认访问 http://localhost:5173
 ```
 
-### 方式三：生产部署（单进程托管，前后端一体）
+### 方式三：生产部署（后端同时托管前端静态资源）
 
 ```bash
 # 1. 构建前端（类型检查 + 产物输出到 frontend/dist/）
@@ -245,16 +247,14 @@ python -m uvicorn backend.server.main:app --host 0.0.0.0 --port 8000 --workers 4
 # 此时访问 http://localhost:8000 即完整应用；/api/* 与前端同源，无需 CORS
 ```
 
-> 即使不配置 LLM，论文抓取、任务、笔记、实验（不含 SwanLab 拉取）等核心功能均可正常使用；AI 相关接口会优雅返回降级结果。
-
 ---
 
 ## 🔐 多人 / 内网使用（space-key 软隔离）
 
 项目定位为**不登录的内网小服务**：同一份部署在局域网内被多人访问，靠 **space-key** 做数据软隔离，而非账号体系。
 
-- **身份即密钥**：首次进入会提示填写一个稳定的空间密钥（或携带 `?space=<key>` 共享链接）。密钥会被 `trim + lower` 后直接作为 `space_id`（不哈希、允许中文/符号、最小长度 4）。
-- **数据隔离**：所有读写都按 `space_id` 过滤；存量数据归入默认空间 `__default__`。系统级配置（LLM、CORS、`.env`）保持全局不隔离。
+- **空间选择**：首次进入会提示填写一个稳定的空间密钥（或携带 `?space=<key>` 共享链接）。密钥会被 `trim + lower` 后直接作为 `space_id`（不哈希、允许中文/符号、最小长度 4）。
+- **数据隔离**：空间业务数据按 `space_id` 过滤，历史数据位于 `__default__`。备份和 LLM、SwanLab、Skills 等系统配置跨空间共享，远程管理需要 `X-Admin-Token`。
 - **跨设备互通**：同一 space-key 在不同设备 / 浏览器即同一份数据，便于团队共享某个研究空间。
 - **共享链接**：在界面里复制「分享空间」链接（`?space=<key>`），对方打开即进入同一空间。
 
@@ -264,23 +264,11 @@ python -m uvicorn backend.server.main:app --host 0.0.0.0 --port 8000 --workers 4
 
 ## 📦 数据备份与多设备同步
 
-你的所有研究数据（论文 / 任务 / 笔记 / 实验 / 知识库）都存放在后端数据目录 `DATA_DIR`（默认 `<项目根>/data`，含 SQLite 数据库 `ai_research_os.db`）。以下三种方式可保证数据不丢失、可在多设备间迁移。
+默认数据库位于 `data/ai_research_os.db`。外部 Obsidian Vault 与绑定的开发项目仍存放在原始目录，其备份需要单独管理。
 
-### 1. 把数据目录指向同步盘（零代码，已原生支持）
+### 1. 更换数据目录
 
-后端通过环境变量 `DATA_DIR` 定位数据目录，启动时若目录不存在会自动建库建表。因此**无需改任何代码**，只要把 `DATA_DIR` 指到一个被 Syncthing / OneDrive / iCloud 等实时同步的目录即可：
-
-```powershell
-# Windows (PowerShell) —— 在启动前设置，建议写进 start.ps1 或系统环境变量
-set DATA_DIR=D:\你的同步盘\airos-data
-```
-
-```bash
-# Linux / macOS (bash/zsh)
-export DATA_DIR=~/synced/airos-data
-```
-
-> ⚠️ **不要在两台机器上同时运行 app 并写入同一个同步目录**：SQLite 不支持多进程并发写，同时写会导致数据库损坏。正确做法是「一台写、其余只读」，或在一台做完改动、同步完成后，再在另一台启动。
+启动时传入 `-DataDir`（Windows）或 `--data-dir`（macOS / Linux）。也可在仓库根目录的 `.airos-data-dir` 首行写入本机的数据目录，或在环境中设置 `DATA_DIR`。多设备共享通常只需运行一个后端，再从其他设备访问同一实例。
 
 ### 2. 应用内导出 / 导入备份包（迁移到新设备最稳妥）
 
@@ -301,51 +289,9 @@ curl -X POST http://localhost:8000/api/backup/export -o airos-backup.zip
 curl -X POST http://localhost:8000/api/backup/import -F "file=@airos-backup.zip"
 ```
 
-### 3. 后端依赖隔离（venv，不污染全局 Python）
+### 3. 在两台设备间轮流使用同一份数据
 
-`start.ps1` / `start.sh` 首次运行时会自动在项目根创建 `.venv` 虚拟环境；每次启动会比较 `backend/requirements.txt` 的内容指纹并预检全部直接依赖，文件变化或包缺失时自动同步。之后所有后端操作都使用 `.venv` 内的解释器——**不会污染系统全局 Python**。正式部署（Docker）时容器本身天然隔离，无需额外处理。
-
-> 想完全手动控制？参考上方「方式二：手动启动」，用你自己的虚拟环境 `pip install -r backend/requirements.txt` 即可。
-
----
-
-## 📡 双设备实时同步（Syncthing）
-
-把数据目录指向同步盘后，最顺手的「单数据源」方案是用 **Syncthing** 在两台机器之间实时同步 `DATA_DIR`。这跟上一节「指向同步盘」是同一件事，只是把"手动同步 / 云盘"换成了"去中心化实时同步"，更适合日常双设备办公。
-
-### 1. 为什么用 Syncthing
-
-- 上一节的「应用内导出 / 导入备份包」是**整盘覆盖、不合并**——换机可以，但日常来回倒腾会丢改动。
-- 日常双设备办公的正确姿势是 **单数据源**：把 `DATA_DIR` 指到 Syncthing 同步盘，两台机器共用同一份 SQLite 数据库与文件，从根上消灭"哪边才是最新"的不一致。
-- Syncthing 免费、开源、去中心化，**不绑定任何云账号**，数据只在你自己的设备之间流动。
-
-### 2. 实操步骤（Windows + macOS，Linux 同理）
-
-1. 在两台机器都装上 Syncthing（官网下载，一路下一步即可）。
-2. 选一个同步文件夹（例如 Windows `D:\Sync\airos-data`、macOS `~/Sync/airos-data`），在 Syncthing 里把它加为"需要同步的文件夹"，并互相添加对方的设备 ID（扫码 / 粘贴即可）。
-3. 启动本应用时把 `DATA_DIR` 指到该目录：Windows `.\start.ps1 -DataDir D:\Sync\airos-data`；macOS / Linux `./start.sh -d ~/Sync/airos-data`。（也可把路径写进项目根 `.airos-data-dir` 文件，首行填路径，"设一次忘掉"。）
-4. 首次在一台机器启动会自动建库建表，Syncthing 把它同步到另一台——之后两边就是同一份数据。
-
-### 3. ⚠️ 铁律：同一时刻只能有一台机器在写这个库
-
-SQLite **不支持多进程并发写**。两个 app 进程同时写一个 `.db` 文件，有数据库损坏、数据丢失的风险。
-
-> **离开工位前，关掉那台机器的 app**（或至少别两台同时开着写）。等到另一台要用时再启动。这是用"单数据源"方案唯一的纪律要求。
-
-### 4. 冲突了怎么办
-
-如果不小心两台同时写了，Syncthing 可能对发生冲突的文件生成 `.sync-conflict-<时间戳>` 副本。处理步骤：
-
-1. **先停掉两台机器的 app**（避免继续写入）。
-2. 对比 `.sync-conflict` 副本与原始文件，保留你想要的那一份。
-3. 删掉冲突副本，再正常启动其中一台。
-
-> 应用内「导出 / 导入备份包」仍可作一次性的换机兜底（见上一节），但它会整体覆盖，日常别依赖它来合并改动。
-
-### 5. 适用边界
-
-- 纯本地、个人多设备（Windows / macOS / Linux）实时同步的**首选**。
-- 目前**不含手机端**：如果要手机也能看 / 改，那是另一回事（T2 外置后端方案，暂不在本期范围）。
+如果使用 Syncthing 等文件同步工具，切换设备前先停止当前实例，等待数据库及相关文件同步完成，再在另一台设备启动。运行中的 SQLite WAL 数据库应使用上面的应用内备份导出。迁移步骤见[运维文档](./docs/OPERATIONS.md)。
 
 ---
 
@@ -354,21 +300,21 @@ SQLite **不支持多进程并发写**。两个 app 进程同时写一个 `.db` 
 ### A. 界面操作
 
 **论文工作流**
-1. **抓取论文**：进入 *论文中心* → 点击「抓取论文」→ 设置关键词 / 数量 → 自动存入数据库并展示。
-2. **AI 总结**：在论文列表点击「总结」，调用配置的 LLM 生成结构化中文摘要（研究背景 / 核心方法 / 贡献 / 实验 / 局限）。
-3. **导出引用**：点击论文卡片的「引用」按钮，生成 BibTeX 并一键回填到笔记。
+1. **抓取论文**：进入 *论文中心* → 点击「抓取论文」→ 设置关键词和数量 → 预览结果 → 勾选要导入的论文。
+2. **AI 总结**：在论文列表点击「总结」，根据题名、摘要等元数据生成中文总结；实验设置和数值仍需核对论文原文。
+3. **导出引用**：点击论文卡片的「引用」按钮，生成 BibTeX 并保存回这篇论文。
 
 **Agent 开发工作流**
 4. **专家团队规划**：进入 *研发实验* → 新建项目并描述想法 → 选择兼容 `software_idea` 的团队协作输出项目草案；预览确认后再应用到项目（可后台运行，完成时 toast 提醒）。
 5. **工具审批**：若后端开启 `manual` / `strict` 审批模式，Agent 要写库时会弹出「允许执行 / 拒绝」审批卡片；拒绝即 fail-closed 不执行。
-6. **查看回放**：在 *运行历史* 打开某次运行 → 「工具审批」tab 看审批决策，「会话回放」tab 看每轮模型实际看到的消息序列。
+6. **查看回放**：在侧边栏 *运行历史* 打开某次运行 → 「工具审批」tab 看审批决策，「会话回放」tab 看每轮模型实际看到的消息序列。
 
 **RAG 文档问答**
-7. **建立索引**：*设置 → RAG 文档检索*（或直接访问 `#rag`）→ 录入要索引的本地 PDF / 文本目录 → 触发索引（复用 LLM embeddings，失败自动降级关键词检索）。
-8. **接地问答**：进入 *AI 助手* → 开启「RAG 问答」开关（可勾选来源）→ 提问。回答会以 `[n]` 标注引用，悬浮查看原文片段；会话切换时 RAG 设置自动恢复。
+7. **建立索引**：在设置的 RAG 面板录入后端可读取的 PDF、Markdown 或文本路径，触发索引并查看后台任务进度。
+8. **接地问答**：进入 *AI 助手* → 开启「知识增强」，选择资料来源并提问。回答下方可展开引用片段，支持定位的 PDF 可打开相应原页。
 
 **自动化**
-9. **定时任务**：打开 *定时任务*（Cmd+K 搜「cron」）→ 新建任务，三种类型任选：`command`（执行任意命令）/ `agent_run`（跑多 Agent 管线）/ `arxiv_fetch`（定时抓论文入库）→ 设 Cron 表达式（如 `0 9 * * 1` 每周一 9 点）→ 查看执行历史。
+9. **定时任务**：打开 *定时任务*（Cmd+K 搜「cron」）→ 新建任务，类型可选 `command`（在后端主机运行命令）/ `agent_run`（跑多 Agent 管线）/ `arxiv_fetch`（定时抓论文入库）→ 设 Cron 表达式（如 `0 9 * * 1` 每周一 9 点）→ 查看执行历史。
 
 **通用**
 10. **全局搜索**：按 `Ctrl / Cmd + K`，输入关键词跨所有 Hub 检索，或直接 ↑↓ + Enter 直达命令。
@@ -376,75 +322,28 @@ SQLite **不支持多进程并发写**。两个 app 进程同时写一个 `.db` 
 
 ### B. 通过 API（curl）
 
-后端独立运行在 `:8000`，亦可经前端 `:5173` 的 vite proxy 访问。以下示例直接打后端：
+以下示例在 Bash 中运行，后端默认监听本机 8000 端口。健康检查为系统级接口；论文、Chat、Agent 和 RAG 等数据接口要求 `X-Space-Key`，使用界面中相同的空间键即可查看同一份数据。
 
 ```bash
-# 健康检查 + LLM 状态
-curl http://localhost:8000/api/healthz
-curl http://localhost:8000/api/llm/status
+api=http://localhost:8000/api
+space=research-demo
+curl "$api/healthz"
+curl -H "X-Space-Key: $space" "$api/papers?limit=10"
 
-# 获取论文列表（前 100 篇）
-curl http://localhost:8000/api/papers
+# 为仓库自带的 Markdown 文档建立索引。相对路径基于后端工作目录。
+curl -X POST "$api/rag/index" -H "X-Space-Key: $space" \
+  -H 'Content-Type: application/json' -d '{"paths":["docs"],"fileTypes":["md"],"recursive":true}'
 
-# 抓取论文（POST，JSON body：query 为 arXiv 检索式，keywords 过滤，max_results 数量）
-curl -X POST http://localhost:8000/api/papers/fetch \
-  -H "Content-Type: application/json" \
-  -d '{"query":"cat:cs.CV","keywords":["diffusion","segmentation"],"max_results":10}'
+# 索引完成后检索原文片段
+curl -X POST "$api/rag/retrieve" -H "X-Space-Key: $space" \
+  -H 'Content-Type: application/json' -d '{"question":"如何停止后台服务？","topK":5}'
 
-# 为论文生成 BibTeX（需先有 paper_id）
-curl -X POST http://localhost:8000/api/papers/<PAPER_ID>/bibtex
-
-# 创建任务
-curl -X POST http://localhost:8000/api/tasks \
-  -H "Content-Type: application/json" \
-  -d '{"title":"复现 PaperX","priority":"high","status":"todo"}'
-
-# 创建笔记
-curl -X POST http://localhost:8000/api/notes \
-  -H "Content-Type: application/json" \
-  -d '{"title":"阅读笔记","content":"# 摘要\n...","type":"summary"}'
-
-# 全局搜索（跨论文/任务/项目/笔记/实验）
-curl "http://localhost:8000/api/search?q=transformer"
-
-# AI 对话（SSE 流式）；rag_enabled=true 时自动检索已索引文档并标注引用
-curl -N -X POST http://localhost:8000/api/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"message":"帮我抓取关于 diffusion 的论文","rag_enabled":true}'
-
-# Multi-Agent 后台运行（返回 run_id，再轮询 /stream 拿进度）
-curl -X POST http://localhost:8000/api/agent/runs \
-  -H "Content-Type: application/json" \
-  -d '{"requirement":"做一个待办事项 Web 应用"}'
-# 取进度（SSE 流式）：
-curl -N "http://localhost:8000/api/agent/runs/<RUN_ID>/stream"
-# 查看某次运行的「可重放日志」（每轮模型实际看到的消息序列）：
-curl "http://localhost:8000/api/agent/runs/<RUN_ID>/replay"
-# 处理待审批工具（approval_id 来自 SSE 的 tool_approval 事件或 GET /approvals）：
-curl -X POST "http://localhost:8000/api/agent/runs/<RUN_ID>/approvals/<APPROVAL_ID>" \
-  -H "Content-Type: application/json" \
-  -d '{"approved":true}'
-
-# RAG：列出索引源 / 触发索引 / 问答
-curl "http://localhost:8000/api/rag/sources"
-curl -X POST http://localhost:8000/api/rag/index \
-  -H "Content-Type: application/json" \
-  -d '{"path":"D:/docs/my-papers","name":"我的文献库","recursive":true}'
-curl -X POST http://localhost:8000/api/rag/query \
-  -H "Content-Type: application/json" \
-  -d '{"question":"这篇论文的核心方法是什么？","topK":5}'
-
-# Cron：创建定时 arXiv 抓取任务（每周一 09:00；jobType 支持 command/agent_run/arxiv_fetch）
-curl -X POST http://localhost:8000/api/cron/jobs \
-  -H "Content-Type: application/json" \
-  -d '{"name":"每周论文","schedule":"0 9 * * 1","jobType":"arxiv_fetch","payload":{"query":"cat:cs.CV","keywords":["diffusion"],"max":10,"days":1},"enabled":true}'
-# 列出任务 / 手动触发 / 查看执行历史
-curl "http://localhost:8000/api/cron/jobs"
-curl -X POST "http://localhost:8000/api/cron/jobs/<JOB_ID>/run"
-curl "http://localhost:8000/api/cron/jobs/<JOB_ID>/history"
+# 已配置生成模型时，在聊天中使用检索材料
+curl -N -X POST "$api/chat/completions" -H "X-Space-Key: $space" \
+  -H 'Content-Type: application/json' -d '{"message":"如何停止后台服务？","rag_enabled":true}'
 ```
 
-> 说明：遗留的 `/api/agent/run`（一次性 SSE）已删除，统一走 `/api/agent/runs` 后台模式（落库即返、可取消、可审批、可跨页面接收完成提醒）。
+更多任务、论文、Agent 运行、工具审批与备份请求见 [API 文档](./docs/API.md)。运行时接口及请求字段也可在本机 `http://localhost:8000/docs` 查看。
 
 ### C. 直接调用 Python 脚本
 
@@ -458,11 +357,11 @@ python -m scripts.fetch_arxiv fetch --keywords "vision transformer" --max 20 --d
 # 列出已存论文（前 50 篇）
 python -m scripts.fetch_arxiv list --limit 50
 
-# AI 总结单篇论文（需配置 LLM）
-python -m scripts.summarize_paper <arxiv_id>
+# AI 总结单篇论文，将 PAPER_ID 替换为记录 ID
+python -m scripts.summarize_paper PAPER_ID
 ```
 
-> 脚本通过环境变量 `DATA_DIR` 定位数据库；不设置时默认使用 `<项目根>/data`。后端在启动时会自动注入该变量。
+> 以上 CLI 默认操作历史空间 `__default__`；`PAPER_ID` 取自论文记录的 `id`。需要使用其他空间时，请通过界面或带空间头的 API 操作。
 
 ---
 
@@ -489,13 +388,13 @@ ai-research-os/
 │   │   ├── agents/            # Agent 服务、团队定义与后台 DAG 运行器
 │   │   ├── development/       # 研发工作区与后台运行器
 │   │   ├── rag/               # RAG 切片、嵌入、索引、检索与后台任务
-│   │   ├── services/          # 备份与设置应用服务
+│   │   ├── services/          # 聊天、附件、备份与设置应用服务
 │   │   ├── llm.py            # urllib 实现的 OpenAI 兼容 LLM 客户端（含 embeddings，零新依赖）
 │   │   ├── db.py             # 进程内引导 database.py + init_db()
 │   │   ├── deps.py           # get_space_id 空间隔离依赖
 │   │   ├── context.py        # 上下文管理（token 估算 / LLM 摘要 / compact_messages）
 │   │   ├── tool_registry.py  # 工具注册表 + 审批策略内核（safe / sensitive / dangerous）
-│   │   ├── tools/            # 插件化内置工具（@register_tool，自动发现；含 code_exec 沙箱）
+│   │   ├── tools/            # 插件化内置工具（@register_tool，自动发现；含受限代码执行工具 code_exec）
 │   │   ├── cron_scheduler.py # 自研零依赖 Cron 调度器（原子领取 + 统一执行/历史入口）
 │   │   └── routers/          # 各 Hub 路由（tasks/papers/.../agent/chat/rag/cron）
 │   ├── resources/agents/      # Agent 角色、角色模板与内置团队 JSON
@@ -514,13 +413,13 @@ ai-research-os/
 │   └── obsidian_service.py    # Obsidian 集成
 ├── tests/                     # pytest 后端回归（按 chat/agents/rag/papers/infrastructure 分域）
 │   ├── conftest.py            # 临时 DATA_DIR/LOG_DIR、子进程隔离与假绿检测
-│   ├── backend/               # 15 个可发现测试模块 + 隔离回归实现
-│   └── diagnostics/           # 手工排障，不进入自动回归
+│   └── backend/               # 按领域组织的测试与隔离回归实现
 ├── data/                      # 数据目录（SQLite / PDF / 导出，已 gitignore）
 ├── docs/                      # 架构与设计文档（见 docs/README.md 索引）
 ├── AGENTS.md                  # 项目与开发规范（给 AI 协作者）
 ├── CHANGELOG.md               # 版本与里程碑变更记录
-├── start.ps1 / start.sh       # 一键启动脚本（Windows / macOS / Linux）
+├── start.bat / stop.bat        # Windows 启停脚本
+├── start.sh                   # macOS / Linux 启动脚本
 └── .airos-data-dir            # （可选）数据目录指针，首行即路径
 ```
 
@@ -534,7 +433,7 @@ ai-research-os/
 
 | 变量 | 默认 | 说明 |
 |------|------|------|
-| `LLM_BASE_URL` | `（空）` | OpenAI 兼容 LLM 基址，需在设置页 / `.env` 填写（本身含 `/v1`） |
+| `LLM_BASE_URL` | `（空）` | OpenAI 兼容 LLM 基址，需在设置页 / `.env` 填写（按供应商要求填写完整基址） |
 | `LLM_HTTP_PATH` | `/chat/completions` | 聊天补全路径；最终 endpoint = `{BASE_URL}{LLM_HTTP_PATH}` |
 | `LLM_API_KEY` | `（空）` | Bearer Token |
 | `LLM_MODEL` | `（空）` | 模型名，可在设置页从接口读取可用模型 |
@@ -543,7 +442,7 @@ ai-research-os/
 | `LLM_TIMEOUT` | `120` | 请求超时（秒） |
 | `DB_PATH` | `<DATA_DIR>/ai_research_os.db` | SQLite 路径 |
 | `DATA_DIR` | `<项目根>/data` | 数据目录 |
-| `APP_HOST` / `APP_PORT` | `0.0.0.0` / `8000` | 后端监听 |
+| Uvicorn `--host` / `--port` | 手动运行默认 `127.0.0.1` / `8000` | 实际监听地址与端口由启动命令指定 |
 | `ADMIN_TOKEN` | `（空）` | 远程系统管理令牌；为空时只允许本机管理设置、备份、SwanLab 与 Skills |
 | `CORS_ORIGINS` | `*` | 允许的前端来源（逗号分隔，生产建议收敛） |
 | `LOG_DIR` | `<项目根>/logs` | 长期日志目录 |
@@ -567,14 +466,14 @@ ai-research-os/
 | 变量 | 默认 | 说明 |
 |------|------|------|
 | `WEB_SEARCH_PROVIDER` | `duckduckgo` | Agent 联网搜索首选源：`duckduckgo`（零密钥）/ `bocha`（博查，国内直连）/ `wikipedia`（百科兜底） |
-| `BOCHA_API_KEY` | `（空）` | 博查搜索 API Key（bochaai.com 注册，含免费额度） |
+| `BOCHA_API_KEY` | `（空）` | 选用博查作为搜索源时使用的 API Key |
 | `CRON_SCAN_INTERVAL` | `60` | Cron 调度器扫描间隔（秒） |
-| `CRON_SUBPROCESS_TIMEOUT` | `（空）` | command 型 Cron 任务子进程超时（秒） |
+| `CRON_SUBPROCESS_TIMEOUT` | `120` | command 型 Cron 任务子进程超时（秒） |
 
-- **LLM 可配置化**：不依赖 `openai` SDK，改用 `backend/server/llm.py` 中基于 `urllib` 的客户端，可对接任意 OpenAI 兼容端点；`/v1/embeddings` 同时用于 RAG 索引。连接状态见 `/api/llm/status`。
+- **LLM 可配置化**：不依赖 `openai` SDK，改用 `backend/server/llm.py` 中基于 `urllib` 的客户端，可对接任意 OpenAI 兼容端点；RAG 可单独配置 API 或本地嵌入模型。连接状态见 `/api/llm/status`。
 - **数据库路径**：默认 `data/ai_research_os.db`，可通过 `DB_PATH` / `DATA_DIR` 覆盖；数据库以 WAL 模式打开，支持多 worker 并发。
-- **前端端口**：`frontend/vite.config.ts` 中 `server.port`（默认 5173），其 `server.proxy['/api']` 转发到 `VITE_API_TARGET`（默认 `http://localhost:8000`；`start.ps1` 会根据 `-ApiPort` 自动设置）。
-- **SwanLab**：在 *研发实验* 或调用 `/api/swanlab/config` 填写 API Key。
+- **前端端口**：`frontend/vite.config.ts` 中 `server.port`（默认 5173），其 `server.proxy['/api']` 转发到 `VITE_API_TARGET`（默认 `http://localhost:8000`；`start.bat` 会根据 `-ApiPort` 自动设置）。
+- **SwanLab**：在设置中配置 API Key。当前脚本模块的包导入影响同步入口，详见[技术债清单](./docs/TECH-DEBT.md)。
 - **Cron 定时任务**：通过 `/api/cron/jobs` 管理（或前端「定时任务」工具页），配置与执行历史存入数据库（`cron_jobs` / `cron_run_history` 表）。
 
 ---
@@ -583,11 +482,10 @@ ai-research-os/
 
 ```bash
 # 前端
-cd frontend
-npm run dev       # 启动开发服务器（/api 经 proxy 转发到后端 :8000）
-npm run build     # 类型检查 + 生产构建（输出 dist/，由后端静态托管）
-npm run preview   # 预览生产构建
-npm run lint      # ESLint 检查（--max-warnings 0，零警告通过）
+npm --prefix frontend run dev       # 启动开发服务器（/api 经 proxy 转发到后端 :8000）
+npm --prefix frontend run build     # 类型检查 + 生产构建（输出 dist/，由后端静态托管）
+npm --prefix frontend run preview   # 预览生产构建
+npm --prefix frontend run lint      # ESLint 检查（--max-warnings 0，零警告通过）
 
 # 后端
 python -m uvicorn backend.server.main:app --port 8000 --workers 4   # 启动后端（多 worker）
@@ -604,7 +502,7 @@ pytest --collect-only                          # 只查看收集结果
 python -m scripts.eval_rag_golden gate
 ```
 
-Python 脚本无需构建，直接 `python -m scripts.xxx` 运行。
+Python 脚本无需构建，直接 `python -m scripts.<模块名>` 运行。
 
 ---
 
@@ -633,12 +531,11 @@ Python 脚本无需构建，直接 `python -m scripts.xxx` 运行。
 
 ```bash
 # 前端：lint、Vitest、架构边界、类型检查与构建
-cd frontend
-npm run verify
+npm --prefix frontend run verify
 
 # 后端：语法检查 + 核心 pytest 回归
 python -m compileall -q backend scripts tests
-pytest -m core
+python -m pytest -m core
 ```
 
 > 前端使用 Vitest；后端使用 pytest。复杂的 SQLite、多进程与模块级环境回归仍由共享夹具放入隔离子进程执行，普通新增测试应直接写成 pytest 测试与 fixture。
@@ -648,8 +545,8 @@ pytest -m core
 
 - **前端**
   - TypeScript 开启严格模式；禁止 `any` 滥用。
-  - 组件文件 `PascalCase`（如 `PaperList.tsx`），工具函数 `camelCase`。
-  - 类型集中放 `src/types/`，跨 Hub 状态用 Zustand（按 Hub 拆分 store）。
+  - 组件文件 `PascalCase`（如 `PaperHub.tsx`），工具函数 `camelCase`。
+  - 跨 Hub 类型放 `src/types/`，跨页面状态用 Zustand；Hub 内部也可维护专用类型和局部状态。
   - **新增页面/能力的归属判断**：有独立数据模型 → 才考虑一级导航（`src/config/navigation.ts` 的 `navGroups`）；否则 → 作为工具命令（`toolCommands`）暴露给 Cmd+K，并嵌入所属业务域。导航 manifest 是单一数据源，侧边栏无硬编码。
   - 提交前通过 ESLint（`--max-warnings 0`）。
 - **后端（Python）**
@@ -677,16 +574,16 @@ pytest -m core
 
 | 现象 | 可能原因 | 解决 |
 |------|----------|------|
-| 前端「LLM Offline」/ `/api/llm/status` 显示 reachable=false | 未配置 LLM 端点 / 服务未启动 | 检查 `.env` 的 `LLM_BASE_URL`/`LLM_API_KEY`；启动兼容 LLM 端点；`curl /api/llm/status` 验证 |
+| `/api/llm/status` 显示 `reachable=false` | 未配置 LLM 端点 / 服务未启动 | 检查 `.env` 的 `LLM_BASE_URL`/`LLM_API_KEY`；启动兼容 LLM 端点；`curl http://localhost:8000/api/llm/status` 验证 |
 | `/api/*` 返回 404 | 前端 proxy 未指向后端 / 后端未启动 | 确认后端 `:8000` 已起；确认 `vite.config.ts` 的 `server.proxy['/api'].target` 指向 `VITE_API_TARGET` |
 | `/api/*` 返回 500 | Python 后端异常 | 运行 `.venv\Scripts\python -m scripts.log_view --kind error --lines 100`；确认 `pip install -r backend/requirements.txt` 已完成 |
-| AI 总结失败降级为模板 | LLM 端点不可达 / 模型名错误 | `curl /api/llm/status`；检查 `LLM_MODEL` 与端点是否支持 `{BASE_URL}/chat/completions` |
+| AI 总结显示元数据模板 | LLM 端点不可达 / 模型名错误 | `curl http://localhost:8000/api/llm/status`；检查 `LLM_MODEL` 及端点是否支持配置的聊天补全路径 |
 | RAG 索引失败 / 回答无引用 | LLM 不支持 `/v1/embeddings` 或索引未建 | 确认在设置页「RAG 文档检索」录入并触发索引；确认 `rag_enabled=true` 且勾选了来源；不支持 embedding 时后端会自动降级关键词检索 |
 | Agent 卡在「等待审批」 | 审批模式为 manual/strict 或工具被 `AGENT_REQUIRE_APPROVAL_TOOLS` 强制 | 在前端审批卡片 / 运行历史「工具审批」tab 处理；或调 `AGENT_APPROVAL_MODE=auto`；超时（默认 300s）自动按拒绝处理 |
-| Cron 任务没触发 | 表达式写错 / 调度器未启动 / 多 worker 抢锁 | 检查表达式（5 字段 cron 或 daily/weekly/hourly 快捷词）；`curl /api/cron/jobs` 看 enabled 与 next_run；查看执行历史 `/api/cron/jobs/{id}/history` |
-| 实验拉取失败 | 未配置 SwanLab Key | 在研发实验 / 设置中填写 API Key |
-| 前端依赖装不上 | Node 版本过低 | 升级到 Node ≥ 18 |
-| 数据库偶尔写入失败（busy） | 多进程/多设备并发写 | 确保同一时刻仅一个进程写库；见「数据备份与多设备同步」铁律 |
+| Cron 任务没触发 | 表达式写错 / 调度器未启动 / 多 worker 抢锁 | 检查表达式（5 字段 cron 或 daily/weekly/hourly 快捷词）；带空间头请求 `GET /api/cron/jobs` 看 enabled 与 next_run；查看执行历史 `/api/cron/jobs/{id}/history` |
+| 实验拉取失败 | 未配置 SwanLab Key，或 SwanLab 集成脚本导入失败 | 检查设置页的集成凭据与后端错误日志。已知脚本限制见[技术债清单](./docs/TECH-DEBT.md)。 |
+| 前端依赖装不上 | Node 版本过低 | 使用与 CI 一致的 Node 22 并运行 `npm --prefix frontend ci` |
+| 数据库偶尔写入失败（busy） | 多进程/多设备并发写 | 检查是否有额外部署或同步设备同时写入同一数据库，并缩短长写事务 |
 
 ---
 
@@ -694,7 +591,7 @@ pytest -m core
 
 除本文外，更深入的设计与实现文档集中在 [`docs/`](./docs/README.md)：
 
-- **ARCHITECTURE.md** — 系统定位、进程模型、分层、请求生命周期、关键架构决策（已合并原 SYSTEM-DESIGN）
+- **ARCHITECTURE.md** — 系统定位、进程模型、分层、请求生命周期、关键架构决策
 - **DATA-MODEL.md** — SQLite 数据模型、space-key 隔离、业务表（数量以 `docs/_meta.json` 为准）、更新语义
 - **API.md** — 全部 `/api/*` 路由、SSE 帧格式、curl 速查
 - **AGENT-LLM.md** — LLM 客户端、Chat ReAct 循环、角色化 Agent 管线、Skills 约定
@@ -710,4 +607,4 @@ pytest -m core
 
 ---
 
-**最后更新**：2026-09-02 · 数字以 `docs/_meta.json` 为准（`python -m scripts.gen_docs_meta` 生成）
+发布变更见 [CHANGELOG.md](./CHANGELOG.md)，表、路由模块和懒加载页面统计见 [项目元数据](./docs/_meta.json)

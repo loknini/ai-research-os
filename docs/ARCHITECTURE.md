@@ -1,6 +1,6 @@
 # 系统架构
 
-> 核对日期：2026-09-29；事实数字以 `docs/_meta.json` 为准（当前 `hubs=12 / routers=22 / tables=37`）。
+> 架构统计由[代码生成的元数据](./_meta.json)提供。
 > 索引：[README](./README.md) · [DATA-MODEL](./DATA-MODEL.md) · [API](./API.md) · [AGENT-LLM](./AGENT-LLM.md) · [FRONTEND](./FRONTEND.md) · [OPERATIONS](./OPERATIONS.md)
 
 ## 1. 定位与硬约束
@@ -23,13 +23,13 @@
                                                               `-> SQLite WAL + 文件系统 / LLM / arXiv / Crossref / SwanLab
 ```
 
-- `backend/server/main.py`：装配 CORS、异常处理、22 个路由（见 `_meta.json`）与生产态 `frontend/dist`；`backend/server/core/lifecycle.py` 负责数据库初始化、恢复检查及各后台调度器的启动/停止。
+- `backend/server/main.py`：装配 CORS、异常处理、已注册的 API Router与生产态 `frontend/dist`；`backend/server/core/lifecycle.py` 负责数据库初始化、恢复检查及各后台调度器的启动/停止。
 - `backend/server/core/admin_access.py`：部署级管理边界；本机 loopback 免令牌，远程 settings/backup/SwanLab/Skills 请求必须通过 `X-Admin-Token`，与 space-key 软隔离职责分离。
-- `frontend/src/App.tsx`：12 个 Hub 全部 `React.lazy` 分割；业务请求统一经过 `services/api.ts`。
+- `frontend/src/App.tsx`：各路由页面通过 `React.lazy` 分割；业务请求统一经过 `services/api.ts`。
 - `scripts/`：同时是**被 import 的库**（`database/chat_agent_stream/fetch_arxiv`）和**被 subprocess 调的 CLI**（`swanlab/citation/formula/obsidian`），后者经 `SPACE_ID` 环境变量透传空间。
 - `scripts/db/`：`core.py` 管理连接与事务，`migrations/` 用显式版本账本单向升级，`repos/` 按业务域承载 SQL；多 Worker 启动由迁移锁串行化。
 
-**多 Worker**：`uvicorn --workers N` 无 `--reload`，状态全落库跨 Worker 可见，无共享内存。
+**多 Worker**：`uvicorn --workers N` 无 `--reload`，不同 Worker 各自持有进程内缓存和线程，运行记录、审批、事件及取消状态通过 SQLite 共享。
 
 ## 3. 请求生命周期
 
@@ -68,13 +68,13 @@ embedding profile 下以 `chunk_hash` 复用向量缓存，无变化重扫不会
 
 | 决策 | 理由 |
 |---|---|
-| `urllib` 而非 SDK | 零依赖、端点/鉴权/流式可控；`LLM_BASE_URL` 含 `/v1`，`LLM_HTTP_PATH=/chat/completions`，`{base}{path}` 拼接，`config.py` 自动去重 `/v1/v1` |
-| 状态全落 SQLite | 多 Worker 可见/可取消/重启不丢；`UPDATE rowcount` 即锁 |
+| 标准库 LLM 客户端 | 使用 `urllib` 处理兼容端点的鉴权和流式响应；`LLM_BASE_URL` 含供应商要求的版本前缀，`LLM_HTTP_PATH=/chat/completions`，`{base}{path}` 拼接，`config.py` 自动去重 `/v1/v1` |
+| 运行状态持久化 | SQLite 保存任务状态、审批和回放。并发领取通过带状态条件的更新或租约完成 |
 | 线程+自建 loop 跑 Agent | `run_role` 是同步生成器（同步 urllib），入协程会卡死事件循环 |
 | `send()` 暂停而非回调 | 审批语义清晰：`yield __approval_required → gen.send(bool)` |
 | 摘要而非截断 | 截断会切断 `assistant(tool_calls)→tool` 配对；`context.py` 选最近 `user` 边界切分 |
 | `@register_tool` 自动发现 | `tools/` 目录 `pkgutil` 发现，`safe/sensitive/dangerous × auto/manual/strict` 随注册声明 |
-| SQLite-vec 为派生索引 | `rag_chunks` 仍是真源；扩展缺失/未就绪时流式暴力召回，避免维护 FAISS 第二套持久状态 |
+| FAISS 派生索引 | SQLite 中的 `rag_chunks` 保存源向量；各 Worker 加载已发布的 FAISS 快照，索引异常时使用流式余弦召回 |
 | 轻量显式迁移而非 ORM | SQLite 是唯一数据库；`schema_migrations` + 校验和 + 事务迁移满足审计/恢复需求，不引入 SQLAlchemy/Alembic |
 
 ## 5. 外部依赖（可插拔）
@@ -83,7 +83,8 @@ embedding profile 下以 `chunk_hash` 复用向量缓存，无变化重扫不会
 |---|---|---|
 | LLM | `llm.py` | 总结降级 `fallback`，Chat/Agent 报错帧 |
 | arXiv | `fetch_arxiv` | 抓取失败不影响已有数据 |
-| Crossref/SwanLab/SimpleTex | subprocess | 对应 Hub 降级/只读缓存 |
+| Crossref / SimpleTex | 引用、公式集成 | 引用检索或公式识别依赖相应服务 |
+| SwanLab | 实验路由子进程 | 当前受模块导入错误影响，见[技术债清单](./TECH-DEBT.md#swanlab-脚本入口) |
 
 ## 6. 研发/团队
 

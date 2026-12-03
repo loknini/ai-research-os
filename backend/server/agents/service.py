@@ -44,6 +44,7 @@ except Exception:
 
 # 共享上下文管理（token 估算 / 历史摘要 / 消息压缩）
 from ..context import compact_messages
+from ..tool_calls import invalid_tool_arguments, parse_tool_arguments, tool_response_messages
 
 # 工具审批策略（工具注册表提供）
 try:
@@ -272,20 +273,6 @@ def resolve_role(key: str) -> Dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # 通用角色执行器
 # --------------------------------------------------------------------------- #
-def _safe_params(arguments) -> dict:
-    """将工具参数归一化为 dict（兼容已解析对象与增量 JSON 字符串）。"""
-    if isinstance(arguments, dict):
-        return arguments
-    if isinstance(arguments, str):
-        if not arguments.strip():
-            return {}
-        try:
-            return json.loads(arguments)
-        except json.JSONDecodeError:
-            return {}
-    return arguments if isinstance(arguments, dict) else {}
-
-
 def _load_agent_tools():
     """从全局注册表加载 Agent 能力，不受普通 Chat 工具范围限制。
 
@@ -405,13 +392,16 @@ def run_role(
             results = []
             for call in tool_calls_this_round:
                 name = call.get("name") or ""
-                params = _safe_params(call.get("arguments"))
 
                 # 不仅限制传给模型的 schema，也在执行前检查节点能力。
                 if name not in available_tool_names:
                     result = {"success": False, "blocked": True,
                               "message": f"工具 {name} 不在当前 Agent 节点的允许范围内"}
-                    results.append((call.get("id", ""), name, result, params))
+                    results.append((call, result))
+                    continue
+                params = parse_tool_arguments(call.get("arguments"))
+                if params is None:
+                    results.append((call, invalid_tool_arguments()))
                     continue
 
                 # —— 工具审批：敏感/危险工具需要审批时暂停，等待消费方决策 ——
@@ -448,29 +438,9 @@ def run_role(
                     "agent": key,
                     "step": f"{name} 已返回结果",
                 }
-                results.append((call.get("id", ""), name, result, params))
+                results.append((call, result))
 
-            messages.append({
-                "role": "assistant",
-                "content": assistant_text,
-                "tool_calls": [
-                    {
-                        "id": cid,
-                        "type": "function",
-                        "function": {
-                            "name": cname,
-                            "arguments": json.dumps(args, ensure_ascii=False),
-                        },
-                    }
-                    for (cid, cname, _res, args) in results
-                ],
-            })
-            for cid, cname, res, _args in results:
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": cid,
-                    "content": json.dumps(res, ensure_ascii=False),
-                })
+            messages.extend(tool_response_messages(assistant_text, results))
 
             # 本轮完整消息序列落重放（模型下一轮实际看到的内容）
             yield {"type": "__replay", "phase": key, "round": _round, "messages": list(messages)}

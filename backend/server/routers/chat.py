@@ -28,10 +28,11 @@ from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
 
 from ..deps import get_space_id
 from .. import db
-from ..core.errors import SSE_DONE, sse_error
+from ..core.errors import SSE_DONE, sse_error, sse_event
 from ..llm import LLMUnavailableError, llm_client
 from ..memory import memory_prompt
 from ..schemas import ChatRequest
+from ..tool_calls import invalid_tool_arguments, parse_tool_arguments, tool_response_messages
 from ..rag import service as rag_service
 from ..services.chat_guard import (
     ToolCallGuard,
@@ -127,20 +128,6 @@ def _parse_skill_command(text: str):
     except json.JSONDecodeError:
         pass
     return name, {"input": argstr}
-
-
-def _parse_tool_arguments(raw: Any) -> dict:
-    """将工具参数归一化为 dict（兼容已解析对象与增量 JSON 字符串）。"""
-    if isinstance(raw, dict):
-        return raw
-    if isinstance(raw, str):
-        if not raw.strip():
-            return {}
-        try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
-            return {}
-    return raw if isinstance(raw, dict) else {}
 
 
 def _extract_text_from_content(content) -> str:
@@ -540,20 +527,24 @@ async def chat_completions(req: ChatRequest, space_id: str = Depends(get_space_i
             round_stop_reason: Optional[str] = None
             for call in tool_calls_this_turn:
                 name = str(call.get("name") or "")
-                params = _parse_tool_arguments(call.get("arguments", {}))
+                params = parse_tool_arguments(call.get("arguments"))
 
                 if round_stop_reason:
                     result_out = blocked_tool_result(round_stop_reason)
                 elif name not in available_tool_names:
                     result_out = unavailable_chat_tool(name, expert_restricted=name in default_tool_names)
                     round_stop_reason = result_out["message"]
+                elif params is None:
+                    result_out = invalid_tool_arguments()
+                    yield sse_event("tool_result", tool=name, result=result_out)
+                    round_stop_reason = tool_guard.record_result(result_out)
                 else:
                     decision = tool_guard.inspect(name, params)
                     if not decision.allowed:
                         round_stop_reason = decision.reason or "工具调用已被安全策略拦截"
                         result_out = blocked_tool_result(round_stop_reason)
                     else:
-                        yield f"data: {json.dumps({'type': 'tool_start', 'tool': name, 'parameters': params}, ensure_ascii=False)}\n\n"
+                        yield sse_event("tool_start", tool=name, parameters=params)
                         result = await asyncio.to_thread(execute_tool, name, params, space_id=space_id)
 
                         # 指令型技能：正文注入 system prompt（仅一次），tool_result 改为精简确认
@@ -579,36 +570,16 @@ async def chat_completions(req: ChatRequest, space_id: str = Depends(get_space_i
                         else:
                             result_out = result
 
-                        yield f"data: {json.dumps({'type': 'tool_result', 'tool': name, 'result': result_out}, ensure_ascii=False)}\n\n"
+                        yield sse_event("tool_result", tool=name, result=result_out)
                         failure_reason = tool_guard.record_result(result_out)
                         if failure_reason:
                             round_stop_reason = failure_reason
 
-                results.append((call.get("id", ""), name, result_out, call.get("arguments", {})))
+                results.append((call, result_out))
 
             # 即便部分调用被拦截，也为每个原生 tool_call 回灌配对结果，避免兼容接口
             # 因缺失 tool_call_id 对应项而拒绝下一次收尾请求。
-            messages.append({
-                "role": "assistant",
-                "content": assistant_text,
-                "tool_calls": [
-                    {
-                        "id": cid,
-                        "type": "function",
-                        "function": {
-                            "name": cname,
-                            "arguments": json.dumps(_parse_tool_arguments(args), ensure_ascii=False),
-                        },
-                    }
-                    for (cid, cname, _res, args) in results
-                ],
-            })
-            for cid, _cname, res, _args in results:
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": cid,
-                    "content": json.dumps(res, ensure_ascii=False),
-                })
+            messages.extend(tool_response_messages(assistant_text, results))
 
             if round_stop_reason:
                 force_final_reason = round_stop_reason

@@ -111,8 +111,7 @@ async def update_history(req: HistoryUpdate, space_id: str = Depends(get_space_i
         exclude={"id", "recordId", "updates"},
     )
     updates.update(flat)
-    supported = {"latexCode", "latex_code", "isFavorite", "is_favorite", "tags", "note"}
-    if not any(key in supported for key in updates):
+    if updates.keys().isdisjoint(db.database.FORMULA_HISTORY_UPDATE_COLUMNS):
         return JSONResponse(
             status_code=400,
             content={

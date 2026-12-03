@@ -17,6 +17,7 @@ from unittest.mock import patch
 from backend.server.core.logging import RequestIdMiddleware, configure_logging
 from backend.server.core.log_maintenance import prepare_layout, prune_logs
 from scripts.log_view import discover_logs, print_tail
+from scripts.start_windows import frontend_environment
 
 
 def _close_managed_handlers() -> None:
@@ -66,7 +67,8 @@ def main() -> int:
     uvicorn_config_path = Path("backend/uvicorn-log-config.json")
     uvicorn_config = json.loads(uvicorn_config_path.read_text(encoding="utf-8"))
     uvicorn_formats = uvicorn_config["formatters"]
-    windows_launcher = Path("start.ps1").read_text(encoding="utf-8-sig")
+    with patch.dict(os.environ, {"FORCE_COLOR": "1"}):
+        windows_background_env = frontend_environment(8000, background=True)
     posix_launcher = Path("start.sh").read_text(encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="airos-logging-qa-") as tmp:
         log_dir = Path(tmp)
@@ -156,9 +158,9 @@ def main() -> int:
                 and "%(msecs)03d" in uvicorn_formats[name]["fmt"]
                 for name in ("default", "access")
             ),
-            "frontend ansi disabled on windows": "NO_COLOR" in windows_launcher
-            and "npm_config_color" in windows_launcher
-            and "RemoveEnvironment @(\"FORCE_COLOR\")" in windows_launcher,
+            "frontend ansi disabled on windows": windows_background_env.get("NO_COLOR") == "1"
+            and windows_background_env.get("npm_config_color") == "false"
+            and "FORCE_COLOR" not in windows_background_env,
             "frontend ansi disabled on posix": "export NO_COLOR=1" in posix_launcher
             and "export npm_config_color=false" in posix_launcher
             and "unset FORCE_COLOR" in posix_launcher,

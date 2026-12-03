@@ -6,11 +6,12 @@ import { useAppStore } from '@/stores/appStore'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ScrollArea } from '@/components/ui/scroll-area'
-import { cn, generateId } from '@/utils'
+import { cn } from '@/utils'
 import {
-  addMessageAPI, createConversationAPI, fetchConversationDetail, updateConversationAPI
+  createConversationAPI, fetchConversationDetail, updateConversationAPI
 } from '@/hubs/chat/services/chatApi'
 import { chatGenerationManager } from '@/hubs/chat/services/chatGenerationManager'
+import { useChatSubmission } from '@/hubs/chat/hooks/useChatSubmission'
 import { useFollowOutput } from '@/hubs/chat/hooks/useFollowOutput'
 import { useChatAttachments } from '@/hubs/chat/hooks/useChatAttachments'
 import { AttachmentDrafts, ChatFilePicker, FileDropZone, MessageAttachments } from '@/hubs/chat/components/ChatAttachments'
@@ -52,21 +53,26 @@ export function ChatPanel() {
   const [showPrompts, setShowPrompts] = useState(false)
   const [conversation, setConversation] = useState<Conversation | null>(null)
   const [streaming, setStreaming] = useState('')
-  const [isGenerating, setIsGenerating] = useState(false)
+  const { submit, submitting } = useChatSubmission(conversationId, conversation)
+  const [generationRunning, setIsGenerating] = useState(false)
+  const isGenerating = generationRunning || submitting
   const [configured, setConfigured] = useState<boolean | null>(null)
   const [error, setError] = useState('')
   const attachments = useChatAttachments(conversationId)
-  const sendingRef = useRef(false)
   const scrollRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const slash = useSlashCommands({ input, setInput, inputRef, conversationId,
     selectedSkill, setSelectedSkill,
     expertSignature: JSON.stringify(conversation?.metadata?.expert), disabled: isGenerating || !isOpen })
   const conversationRef = useRef<Conversation | null>(null)
+  const detailRequest = useRef(0)
   conversationRef.current = conversation
 
   const load = useCallback(async (id: string) => {
+    if (useAppStore.getState().chatConversationId !== id) return
+    const request = ++detailRequest.current
     const detail = await fetchConversationDetail(id)
+    if (request !== detailRequest.current || useAppStore.getState().chatConversationId !== id) return
     if (detail) setConversation(detail)
     else {
       setConversation(null)
@@ -136,7 +142,7 @@ export function ChatPanel() {
         try {
           await load(conversationId)
         } finally {
-          chatGenerationManager.clear(conversationId)
+          chatGenerationManager.clear(conversationId, generation)
           flushing = false
         }
       }
@@ -150,48 +156,32 @@ export function ChatPanel() {
   useEffect(() => { if (onChatHub) setIsOpen(false) }, [onChatHub])
   useEffect(() => { if (isOpen) inputRef.current?.focus() }, [isOpen])
 
-  const ensureConversation = async (): Promise<Conversation> => {
-    if (conversationId) {
-      const existing = conversation?.id === conversationId
-        ? conversation
-        : await fetchConversationDetail(conversationId)
-      if (existing) return existing
-    }
-    const created = await createConversationAPI({
-      id: generateId(), title: '新对话', createdAt: Date.now(), updatedAt: Date.now(),
-      messages: [{ id: generateId(), role: 'system',
-        content: '你是 AI Research OS 的 AI 助手，帮助研究人员管理论文、任务、项目和实验。',
-        timestamp: Date.now() }]
-    })
+  const createConversation = async (signal: AbortSignal) => {
+    const created = await createConversationAPI()
     if (!created) throw new Error('创建会话失败')
-    setConversationId(created.id); setConversation(created)
+    if (signal.aborted || useAppStore.getState().chatConversationId !== conversationId) return null
+    setConversationId(created.id)
+    setConversation(created)
     return created
   }
 
   const send = async () => {
-    const text = input.trim()
-    if ((!text && !attachments.drafts.length) || isGenerating || attachments.processing || sendingRef.current) return
-    sendingRef.current = true
-    setError(''); setShowPrompts(false)
+    if ((!input.trim() && !attachments.drafts.length) || isGenerating || attachments.processing) return
+    setError('')
+    setShowPrompts(false)
     try {
-      const current = await ensureConversation()
-      const prepared = await attachments.prepare(current.id)
-      const body = text || (prepared.attachments.length ? '请概括附件的主要内容。' : '')
-      const message: Message = { id: generateId(), role: 'user',
-        content: prepared.images.length ? [...(body ? [{ type: 'text' as const, text: body }] : []), ...prepared.images] : body,
-        timestamp: Date.now(), metadata: { ...(selectedSkill ? { skill: selectedSkill } : {}), attachments: prepared.attachments } }
-      if (!await addMessageAPI(current.id, message)) throw new Error('保存消息失败')
-      const messages = [...current.messages, message]
-      setConversation({ ...current, messages })
-      setIsGenerating(true)
-      setInput('')
-      attachments.clear()
-      setSelectedSkill(null)
-      void chatGenerationManager.start(messages, current.id)
+      await submit(createConversation, {
+        draft: { text: input, skill: selectedSkill, prepareAttachments: attachments.prepare },
+        onSaved: updated => {
+          detailRequest.current++
+          setConversation(updated)
+          setInput('')
+          attachments.clear()
+          setSelectedSkill(null)
+        },
+      })
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '发送失败')
-    } finally {
-      sendingRef.current = false
     }
   }
 
@@ -249,7 +239,7 @@ export function ChatPanel() {
           <ChatFilePicker disabled={isGenerating || attachments.processing} onFiles={attachments.add} />
           <div className="min-w-0 flex-1 rounded-lg border bg-background px-2 py-1 focus-within:ring-2 focus-within:ring-primary/20">
           {slash.selectedSkill && <SkillTag skill={slash.selectedSkill} onRemove={slash.removeSkill} disabled={isGenerating} />}
-          <Input className="h-8 border-0 px-1 shadow-none focus-visible:ring-0" ref={inputRef} value={input} onChange={event => setInput(event.target.value)}
+          <Input className="h-8 border-0 px-1 shadow-none focus-visible:ring-0" ref={inputRef} value={input} disabled={submitting} onChange={event => setInput(event.target.value)}
           {...slash.inputAttributes} onFocus={slash.onFocus} onBlur={slash.onBlur}
           onKeyDown={event => { if (slash.onKeyDown(event) || event.nativeEvent.isComposing || event.keyCode === 229) return
             if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void send() } }} placeholder={slash.placeholder ?? '输入消息，/ 查看命令'} /></div>

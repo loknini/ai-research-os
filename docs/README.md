@@ -1,6 +1,6 @@
 # 文档索引
 
-> 事实源：`docs/_meta.json`（由 `scripts/gen_docs_meta.py` 从代码生成）。手写数字已全部移除，数字以该文件为准。
+> 项目版本、业务表、挂载的 Router 模块和前端 Hub 数量由[生成脚本](../scripts/gen_docs_meta.py)从代码统计，见[架构元数据](./_meta.json)。各 HTTP 端点可在后端的 `/docs` 查看。
 
 ```mermaid
 flowchart TB
@@ -27,4 +27,4 @@ flowchart TB
 
 - 空间头 `X-Space-Key`（`trim+lower`），处理器级 `Depends(get_space_id)`，非中间件。
 - LLM 调用一律走 `backend/server/llm.py`，禁止 `openai` SDK。
-- 数字（表/路由/Hub/版本）以 `_meta.json` 为准，文档不手写。
+- `_meta.json` 中的 `spaceTables` 统计历史空间回填清单。实际具有 `space_id` 的表及全局表见[数据模型](./DATA-MODEL.md)。

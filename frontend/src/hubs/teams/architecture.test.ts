@@ -53,9 +53,9 @@ describe('专家团队前端架构契约', () => {
     ['上下文对话框显式应用', contextDialog.includes('结果预览') && contextDialog.includes('onApply(output, ids)')],
     ['研发运行显式应用', projectApi.includes('/development-runs') && development.includes('审阅无误，应用到项目')],
     ['研发运行展示授权边界', development.includes('workspaceWrites') && development.includes('verificationCommands')],
-    ['浮动助手复用 Chat 流程', floatingChat.includes('chatGenerationManager.start') && floatingChat.includes('createConversationAPI')],
+    ['浮动助手和完整聊天使用共享提交流程', [floatingChat, chatController].every(source =>
+      source.includes('useChatSubmission(') && source.includes('await submit('))],
     ['旧关键词助手已删除', !floatingChat.includes('useAIAgent') && !fs.existsSync(path.join(repositoryRoot, 'frontend/src/services/aiAgent.ts'))],
-    ['首次发送创建会话并启动生成', chatController.includes('let targetId = currentConversationId') && chatController.includes('chatGenerationManager.start(updatedMessages, targetId')],
   ]
 
   it.each(contracts)('%s', (_label, satisfied) => {

@@ -16,7 +16,7 @@ out/
 .env.*.local
 
 # 用户数据（SQLite 数据库、论文 PDF、笔记内容、备份、cron 配置）——运行时生成，绝不上传
-# 目录由 start.ps1 / start.sh / 后端首次启动自动创建
+# 目录由 start.bat / start.sh / 后端首次启动自动创建
 data/
 
 # 日志：项目根 logs/ 是唯一正式入口；backend/logs/ 已永久废弃，防止旧版本误写回仓库。
@@ -75,7 +75,7 @@ frontend/dist-verify/
 frontend/*_build_test/
 frontend/vite.config.ts.timestamp-*.mjs
 
-# Python virtual environments (start.ps1 自动创建项目内 .venv)
+# Python virtual environments (start.bat 自动创建项目内 .venv)
 .venv/
 backend/.venv/
 __pycache__/
@@ -84,5 +84,5 @@ __pycache__/
 htmlcov/
 /artifacts/
 
-# 本机本地配置（数据目录路径「设一次忘掉」文件，不进库；由 start.ps1 -DataDir / start.sh --data-dir 或用户手动写入）
+# 本机本地配置（数据目录路径「设一次忘掉」文件，不进库；由 start.bat -DataDir / start.sh --data-dir 或用户手动写入）
 .airos-data-dir

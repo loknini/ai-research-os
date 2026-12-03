@@ -373,9 +373,13 @@ def verify_clis() -> None:
 
 
 def verify_startup_dependency_sync() -> None:
-    powershell = (PROJECT_ROOT / "start.ps1").read_text(encoding="utf-8")
+    from scripts.start_windows import BACKEND_PROBE
+
+    launcher = (PROJECT_ROOT / "start.bat").read_text(encoding="utf-8")
+    check("Windows 批处理转发参数到启动器", "scripts.start_windows" in launcher and "%*" in launcher)
+    windows = (PROJECT_ROOT / "scripts/start_windows.py").read_text(encoding="utf-8")
     shell = (PROJECT_ROOT / "start.sh").read_text(encoding="utf-8")
-    for label, source in (("PowerShell", powershell), ("Shell", shell)):
+    for label, source in (("Windows", windows), ("Shell", shell)):
         check(
             f"{label} 启动脚本按 requirements 指纹同步依赖",
             ".airos-requirements.sha256" in source and "requirements.txt" in source,
@@ -384,13 +388,14 @@ def verify_startup_dependency_sync() -> None:
             f"{label} 启动脚本预检 jsonschema",
             all(token in source for token in ("aiosqlite", "dotenv", "fastapi", "jsonschema")),
         )
-        check(
-            f"{label} 启动脚本验证 FAISS 原生检索",
-            all(token in source for token in (
-                "pymupdf", "faiss", "IndexFlatL2",
-                "i.search(v,1)",
-            )),
-        )
+    check(
+        "Shell 启动脚本验证 FAISS 原生检索",
+        all(token in shell for token in ("pymupdf", "faiss", "IndexFlatL2", "i.search(v,1)")),
+    )
+    probe = subprocess.run(
+        [sys.executable, "-c", BACKEND_PROBE], cwd=PROJECT_ROOT, capture_output=True, timeout=60,
+    )
+    check("Windows 启动依赖探测可运行", probe.returncode == 0, probe.stderr.decode(errors="replace"))
 
 
 async def main() -> int:

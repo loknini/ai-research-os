@@ -1,7 +1,6 @@
 # 前端架构与设计系统
 
-> 目录：`frontend/src`；数量与版本以 `docs/_meta.json` 为准（当前 Hubs=12，版本 0.5.0）。
-> 核对日期：2026-09-28
+> 以下路径相对 `frontend/src/`。依赖版本见 [package.json](../frontend/package.json)，路由级 Hub 数量见[元数据](./_meta.json)。
 
 ---
 
@@ -25,13 +24,13 @@
 | `react-pdf` | ^10.4 | PDF 预览 |
 | `tailwindcss-animate` | ^1.0 | 动画插件 |
 
-**刻意没有的东西**：完整 UI 组件库（shadcn 是手写复制进仓库的源码，不是依赖）、通用图表库（`@xyflow/react` 只用于专家团队 DAG）、数学公式渲染库（KaTeX/MathJax 未接入，公式 Hub 的 `LatexPreview` 目前是纯文本回显）。
+聊天 Markdown 通过 `remark-math`、`rehype-katex` 与 KaTeX 渲染数学公式。公式 Hub 的 OCR 预览直接显示 LaTeX 字符串。专家团队的 DAG 编辑器使用 `@xyflow/react`。
 
 ### 研发工作区与浮动助手
 
 - `DevelopmentWorkspace` 位于软件项目详情中，负责工作区检查、团队选择、运行轮询、步骤/命令日志、差异审阅、继续/取消和显式应用。
 - 团队卡片按 `acceptedContexts` 生成中文“去使用”深链；目标 Hub 消费 `action/teamId` 参数一次并预选团队。
-- 浮动 `ChatPanel` 与 Chat Hub 共享 AppStore 中的会话 ID 和模块级流式生成管理器；浮窗创建、发送和展开不会产生第二套聊天历史。
+- 浮动 `ChatPanel` 与 Chat Hub 共用会话 ID、消息提交流程和流式生成管理器。发送时先准备附件并保存用户消息，成功后清除草稿并启动回答。保存失败时保留草稿和附件供重试。
 
 ### 开发依赖
 
@@ -41,7 +40,7 @@
 
 ```bash
 npm run dev       # vite，:5173
-npm run build     # tsc && vite build → dist/
+npm run build     # 架构边界检查、tsc、vite build → dist/
 npm run preview   # vite preview
 npm run lint      # eslint --max-warnings 0
 ```
@@ -63,9 +62,9 @@ npm run lint      # eslint --max-warnings 0
 src/
 ├── main.tsx              入口
 ├── App.tsx               路由表 + 全局布局 + 全局挂件；挂载后端健康检查
-├── hubs/                 12 个功能中心（业务主体）
+├── hubs/                 业务页面及复用的领域面板
 ├── components/
-│   ├── ui/               13 个 shadcn 风格基元（手写）
+│   ├── ui/               项目自有的 UI 组件
 │   ├── layout/           sidebar.tsx / header.tsx
 │   ├── agent/            agent-workflow.tsx / generation-watcher.tsx
 │   ├── chat/             chat-panel.tsx（右下角悬浮）
@@ -73,10 +72,10 @@ src/
 │   ├── search/           command-palette.tsx（Cmd+K）
 │   ├── SpaceGate.tsx     首屏空间口令守卫
 │   └── ErrorBoundary.tsx 顶层错误边界（唯一 class 组件）
-├── stores/               appStore.ts（含 useChatStore）/ generationStore.ts
+├── stores/               appStore.ts / generationStore.ts / themeStore.ts
 ├── services/             api.ts / adminAccess.ts / cronApi.ts
-├── types/index.ts        全局类型（268 行）
-├── utils/                index.ts（13 个工具函数）/ performance.ts（储备工具箱）
+├── types/                共用业务类型与 RAG 类型
+├── utils/                共用格式化、Agent 节点及 RAG 溯源辅助函数
 └── index.css             Tailwind + 主题 token + .glass 材质
 ```
 
@@ -86,24 +85,26 @@ src/
 
 ## 3. Hub 与路由
 
-### 3.1 路由表（`App.tsx`，12 个 Hub）
+### 3.1 路由表（`App.tsx`）
 
-| 路径 | Hub | 侧边栏名称 |
+| 路径 | Hub 或跳转目标 | 用途 |
 |---|---|---|
 | `/` | dashboard | 仪表盘 |
 | `/chat` | chat | AI 助手 |
 | `/paper` | paper | 论文中心 |
-| `/software` | software | 软件开发 |
-| `/experiment` | experiment | 实验管理 |
+| `/lab` | lab | 研发实验，包含软件开发与实验管理 |
+| `/software` | `/lab` | 旧软件开发入口 |
+| `/experiment` | `/lab?tab=experiment` | 旧实验管理入口 |
 | `/knowledge` | knowledge | 知识库 |
 | `/formula` | formula | 公式识别 |
 | `/citation` | citation | 引用生成 |
 | `/task` | task | 任务清单 |
 | `/agent-runs` | agent-runs | 运行历史 |
 | `/teams` | teams | 专家团队 |
-| `/settings` | settings | （在侧边栏 footer） |
+| `/cron` | cron | 定时任务 |
+| `/settings` | settings | 设置 |
 
-无嵌套路由；12 个 Hub 均以 `React.lazy` 做路由级代码分割，`path="*"` 由 NotFound 页面兜底。`/software` 与 `/experiment` 是指向合并后 `/lab` 的兼容重定向。
+路由页面通过 `React.lazy` 加载，`path="*"` 由 NotFound 页面兜底。侧边栏与命令面板的入口见 `config/navigation.ts`。
 
 ### 3.2 App 组件层次
 
@@ -124,20 +125,18 @@ src/
 
 ### 3.3 barrel 拆分现状
 
-**已拆分的 6 个**（入口只负责导出或页面编排）：
+**按业务拆分的入口**（入口只负责导出或页面编排）：
 
 | Hub | 结构 |
 |---|---|
-| `paper/` | `PaperHub.tsx`(容器) · `config.ts` · `types.ts` · `hooks/usePaperData.ts` · `services/papersApi.ts` · `components/PaperFilters` `FetchPapersDialog` |
+| `paper/` | `PaperHub.tsx`(容器) · `config.ts` · `types.ts` · `hooks/usePaperData.ts` · `services/papersApi.ts` · `components/PaperFilters` `FetchPapersTab` |
 | `task/` | `TaskHub.tsx` · `config.ts` · `hooks/useTaskData.ts` · `services/tasksApi.ts` · `utils/taskTree.ts` · `components/TaskItem`(递归) `TaskForm` |
 | `knowledge/` | `KnowledgeHub.tsx` · `config.ts` · `types.ts` · `hooks/useKnowledgeData.ts` · `services/notesApi.ts` `obsidianApi.ts` · `utils/obsidianTree.ts` · `components/NoteCard` `NoteEditor` `ObsidianFileBrowser` `ObsidianFileViewer` `ServerDirectoryPicker` `VaultSelectorDialog` |
 | `software/` | `SoftwareHub.tsx` · `config.ts` · `hooks/useSoftwareData.ts` · `services/projectsApi.ts` · `components/ProjectCard` `ProjectDetail` `ProjectForm` `IdeaFormDialog` |
 | `chat/` | `ChatHub.tsx`（页面编排）· `hooks/useChatController.ts` · `services/chatApi.ts` `chatGenerationManager.ts` · 侧栏/顶部/消息列表/输入区等组件 |
 | `settings/` | `index.tsx`（页面编排）· `hooks/useSettingsController.ts` · 通用/集成/扩展/RAG 面板及独立管理组件 |
 
-**仍以单入口组件为主的 5 个**：`dashboard` · `experiment` · `formula` · `citation` · `agent-runs`。
-
-拆分策略是**零破坏性搬移**：barrel 保持导入路径不变，各拆分文件顶部注释标注了原 monolith 的行号区间。
+`lab/` 组织 software 与 experiment 面板。`cron/`、`teams/` 和 `agent-runs/` 等页面按各自的流程组织。
 
 **新增 Hub 时的标准结构**：
 
@@ -168,9 +167,7 @@ hubs/<name>/
 | 数据缓存 | `papers` / `experiments` / `projects` / `tasks` / `skills` |
 | 加载态 | `isLoadingPapers` / `isLoadingExperiments` |
 
-**持久化**：localStorage key `ai-research-os-storage`，`partialize` 只落盘 4 个字段——`currentHub` / `spaceKey` / `sidebarCollapsed` / `sidebarWidth`。业务数据不落盘，刷新后重新从后端拉。
-
-**`useChatStore`**（同文件）— 仅 devtools 不持久化，`messages` / `isProcessing`。**只服务于右下角悬浮 ChatPanel**，与 `/chat` 路由的 ChatHub 是两套独立体系。
+**持久化**：`ai-research-os-storage` 保存 `currentHub`、`spaceKey`、`sidebarCollapsed`、`sidebarWidth` 和 `chatConversationId`。业务记录刷新后从后端加载。Chat 页面与悬浮 ChatPanel 复用会话 ID 和流式生成管理器。
 
 ### `stores/generationStore.ts`
 
@@ -234,16 +231,13 @@ Chat 顶部的上下文圆环明确区分两类指标：“下轮请求上下文
 
 ## 6. 组件层
 
-### `components/ui/` — 13 个手写基元
+### `components/ui/`
 
-`button` · `badge` · `card` · `input` · `scroll-area` · `separator` · `skeleton` · `toast` · `confirm-dialog` · `pdf-viewer` · `markdown-editor` · `version-history` · `tag-system`
-
-值得注意的几个：
+按钮、卡片、对话框、Toast、Markdown 编辑器、PDF 阅读器和版本历史组件位于这里。
 
 - **`toast.tsx` 有两套 API 并存**：模块级发布订阅（全局 `toast({title, description, variant, action})` + `GlobalToastContainer`，3s 自动消失）与旧的局部 `useToast()`（返回 `{showToast, ToastContainer}`）。ChatHub / PaperHub / Formula / Citation 用后者，其余用前者。
-- **`pdf-viewer.tsx`**：翻页 / 缩放（0.2 步进，上限 3.0）/ 下载；worker 已本地打包（`pdfjs-dist/build/pdf.worker.min.mjs?url`，见根目录 `CHANGELOG.md` 的 T2 核销记录），不再依赖 CDN。
+- **`pdf-viewer.tsx`**：翻页 / 缩放（0.2 步进，上限 3.0）/ 下载；安装依赖时 `frontend/scripts/copy-pdf-worker.mjs` 将与依赖版本匹配的 worker 复制到 `frontend/public/`，开发与生产均从同源 `/pdf.worker.min.mjs` 加载。
 - **`version-history.tsx`**：对接 `/api/versions/*`，支持 note / task / project，**目前仅 TaskHub 接入**。
-- **`tag-system.tsx`**：212 行完整实现，**当前零引用**（各 Hub 用自己的裸 input 标签逻辑）。
 
 ### 业务组件
 
@@ -253,7 +247,7 @@ Chat 顶部的上下文圆环明确区分两类指标：“下轮请求上下文
 | `layout/header.tsx` | title/description/actions 三段式玻璃顶栏 + 私有 `SpaceIndicator`（切换/新建/分享空间，`createPortal` 下拉、视口边界翻转、分享生成 `?space=xxx` 链接写剪贴板） |
 | `layout/sidebar.tsx` | 可拖拽调宽（鼠标+触摸，180–360，低于 110 自动折叠到 72）+ 后端状态灯 |
 | `agent/agent-workflow.tsx` | 多 Agent 协作面板：发起 run → 登记 generationStore → 消费 SSE → 渲染角色时间线 → 支持取消 |
-| `chat/chat-panel.tsx` | 右下角悬浮聊天，含 6 条快捷命令 |
+| `chat/chat-panel.tsx` | 右下角悬浮聊天，在完整聊天页隐藏 |
 | `search/command-palette.tsx` | Cmd/Ctrl+K 全局搜索，`createPortal` 渲染，调 `/api/search` |
 | `paper/paper-card.tsx` | 论文卡片，`React.memo` 包裹 |
 
@@ -306,22 +300,9 @@ Chat 顶部的上下文圆环明确区分两类指标：“下轮请求上下文
 
 ## 8. 类型与工具
 
-### `types/index.ts`（268 行，全局唯一类型文件）
+共用业务类型位于 `types/index.ts`，文档检索和溯源类型位于 `types/rag.ts`。局部类型随对应 Hub 维护。
 
-`Paper` · `SoftwareProject` + `ProjectArchitecture` / `ArchitectureComponent` / `TechChoice` / `ProjectFeature` / `ProjectMilestone` · `Task` + `TaskFilter` / `TaskStats` · `Note` · `Experiment` / `ExperimentRun` · `Skill` · `AppState` · `ChatMessage`
-
-局部类型分散在各 Hub 的 `types.ts` 或内联于 monolith Hub 中。
-> ⚠️ `hubs/citation/index.tsx` 内的局部 `Paper` 接口与全局 `types.Paper` **同名但结构完全不同**（前者是 DOI 元数据），阅读时注意来源。
-
-### `utils/index.ts`（13 个函数）
-
-`cn()`（最高频） · `formatDate` · `formatRelativeTime` · `truncateText` · `generateId` · `deepClone` · `debounce` · `throttle` · `saveToLocalStorage` / `loadFromLocalStorage` · `downloadFile` · `formatFileSize` · `isValidArxivId` · `extractArxivId`
-
-### `utils/performance.ts`（397 行）
-
-`Cache<T>`（LRU + TTL）· `globalCache` · `cached()` · 虚拟滚动 `calculateVirtualScroll` / `useVirtualScroll` · `useLazyLoad` · `batchGenerator` / `loadInBatches` · `PerformanceMonitor`
-
-> **当前几乎无引用**（论文列表用的是自己的分页而非虚拟滚动），属储备工具箱。`debounce`/`throttle` 与 `utils/index.ts` 重复实现。
+`utils/index.ts` 提供通用格式化与 Markdown 文本处理，`utils/agentNodes.ts` 和 `utils/ragProvenance.ts` 分别处理 Agent 节点及检索来源。
 
 ### 已移除的规则式助手入口
 

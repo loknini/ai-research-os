@@ -3,8 +3,7 @@
 ## 分层方向
 
 后端采用“薄入口 + 领域包 + HTTP 路由”的结构，公开启动入口始终保持为
-`backend.server.main:app`。重构只调整 Python 模块归属，不改变 API 路径、响应结构、
-数据库迁移、space-key 隔离或工具协议。
+`backend.server.main:app`。HTTP 路径、请求参数和响应格式见 [API 参考](./API.md)。
 
 依赖方向固定为：
 
@@ -34,8 +33,7 @@ routers → domains/services → db、llm、文件系统等基础设施
 
 RAG、Agent、研发运行器与核心设施分别从 `backend.server.rag`、
 `backend.server.agents`、`backend.server.development`、`backend.server.core` 导入。
-历史根级兼容模块已在仓库内调用方全部迁移后删除，不再维护双入口。Agent CLI 保留在
-`python -m backend.server.agents.service`。
+历史根级兼容模块已移除。可从仓库根目录执行 `python -m backend.server.agents.service roles` 列出 Agent 角色。
 
 ## 结构回归
 

@@ -25,6 +25,7 @@ import urllib.request
 from typing import Any, Dict, Generator, List, Optional
 
 from .core import config
+from .tool_calls import parse_tool_arguments
 from .utils import mask_key
 
 
@@ -147,7 +148,7 @@ class LLMClient:
 
         逐段产生文本；服务支持流式用量时可能产生 ``{"usage": ...}``。SSE 结束后，
         仅当模型请求工具时才至多产生一次 ``{"tool_calls": [...]}``；其中累计的参数
-        会尝试解析为 JSON，失败则保留原字符串。连接失败时抛出
+        解析为参数对象，非对象或无效 JSON 保留原字符串。连接失败时抛出
         ``LLMUnavailableError``。未传 ``tools`` 时仍只产生文本增量。
         """
         eff = self._eff()
@@ -232,8 +233,11 @@ class LLMClient:
                         fn = tc.get("function") or {}
                         if fn.get("name"):
                             slot["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            slot["arguments"] += fn["arguments"]
+                        fragment = fn.get("arguments")
+                        if fragment is not None:
+                            slot["arguments"] += (
+                                fragment if isinstance(fragment, str) else json.dumps(fragment, ensure_ascii=False)
+                            )
         except (urllib.error.URLError, urllib.error.HTTPError, OSError, ConnectionError) as exc:
             raise LLMUnavailableError(str(exc)) from exc
 
@@ -245,14 +249,11 @@ class LLMClient:
             for idx in sorted(tool_acc.keys()):
                 slot = tool_acc[idx]
                 raw_args = slot["arguments"]
-                try:
-                    parsed_args: Any = json.loads(raw_args) if raw_args else {}
-                except json.JSONDecodeError:
-                    parsed_args = raw_args
+                parsed_args = parse_tool_arguments(raw_args)
                 calls.append({
                     "id": slot["id"],
                     "name": slot["name"],
-                    "arguments": parsed_args,
+                    "arguments": parsed_args if parsed_args is not None else raw_args,
                 })
             yield {"tool_calls": calls}
 

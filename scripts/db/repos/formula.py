@@ -1,28 +1,20 @@
 """Formula persistence repository."""
 from __future__ import annotations
 
-import asyncio
 import json
-import os
-import random
-import re
-import sqlite3
-import time
-import uuid
-from datetime import datetime
-from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
-import aiosqlite
+from ..core import DEFAULT_SPACE, get_db, with_busy_retry
 
-from ..core import (
-    DEFAULT_SPACE,
-    _clean_text_for_db,
-    _fetchall,
-    _fetchone,
-    get_db,
-    with_busy_retry,
-)
+FORMULA_HISTORY_UPDATE_COLUMNS = {
+    "latex_code": "latex_code",
+    "latexCode": "latex_code",
+    "is_favorite": "is_favorite",
+    "isFavorite": "is_favorite",
+    "tags": "tags",
+    "note": "note",
+}
+
 
 async def update_formula_history_record(
     record_id: str,
@@ -30,18 +22,10 @@ async def update_formula_history_record(
     space_id: str = DEFAULT_SPACE,
 ) -> bool:
     """按空间更新公式记录；返回 False 表示记录不存在或没有有效字段。"""
-    field_mapping = {
-        "latex_code": "latex_code",
-        "latexCode": "latex_code",
-        "is_favorite": "is_favorite",
-        "isFavorite": "is_favorite",
-        "tags": "tags",
-        "note": "note",
-    }
     normalized = {
         column: value
         for key, value in updates.items()
-        if (column := field_mapping.get(key)) is not None
+        if (column := FORMULA_HISTORY_UPDATE_COLUMNS.get(key)) is not None
     }
     if not normalized:
         return False
@@ -85,6 +69,7 @@ async def delete_formula_history_record(
 
 
 __all__ = [
+    "FORMULA_HISTORY_UPDATE_COLUMNS",
     "update_formula_history_record",
     "delete_formula_history_record",
 ]

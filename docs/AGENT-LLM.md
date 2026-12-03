@@ -18,7 +18,7 @@ Git 项目在独立 worktree/分支中运行，普通目录复制到受控副本
 space-key 入库。每次运行保存团队与输入上下文快照；
 `backend/resources/agents/agent_roles.json` 和旧 `roles` 请求继续可用。
 
-> 版本以 `docs/_meta.json` 为准；核对日期：2026-09-02
+> 项目版本见[架构元数据](./_meta.json)。
 
 ---
 
@@ -26,15 +26,15 @@ space-key 入库。每次运行保存团队与输入上下文快照；
 
 ### 1.1 设计
 
-`backend/server/llm.py`（246 行）用 **Python 标准库 `urllib.request`** 手写 OpenAI 兼容客户端，不引入 `openai` SDK。`requirements.txt` 里对此有明确注释。
+`backend/server/llm.py`用 **Python 标准库 `urllib.request`** 手写 OpenAI 兼容客户端，不引入 `openai` SDK。`requirements.txt` 里对此有明确注释。
 
 | 方法 | 语义 | 失败行为 |
 |---|---|---|
 | `call_llm(messages, *, model, temperature, max_tokens, timeout)` | 非流式，返回 `str \| None` | **吞掉所有异常返回 `None`**，由调用方降级 |
-| `stream_llm(messages, *, ..., tools)` | 生成器：先逐个 yield 文本 delta（`str`）；流结束后若有工具调用，再 yield 一个 `dict` `{"tool_calls":[{id,name,arguments}]}` | 连接失败抛 `LLMUnavailableError` |
+| `stream_llm(messages, *, ..., tools)` | 生成器：先逐个 yield 文本 delta（`str`）；支持用量分片的端点可返回累计 `usage`。若有工具调用，再 yield 一个 `dict` `{"tool_calls":[{id,name,arguments}]}` | 连接失败抛 `LLMUnavailableError` |
 | `is_available()` / `status()` | 配置检查 + TCP 层可达性探测（`socket.create_connection`，3s 超时） | 返回布尔/状态字典 |
 
-模块底部导出单例 `llm_client = LLMClient()`，构造时绑定 `config.settings` 引用——所以设置页热改配置能立刻对后续请求生效。
+单例 `llm_client` 通过 `config.get_effective_llm_settings()` 读取有效配置。设置页保存时清理本进程缓存，其他 Worker 在 5 秒缓存过期后重新读取数据库。
 
 ### 1.2 URL 拼接规则（易错点）
 
@@ -42,7 +42,7 @@ space-key 入库。每次运行保存团队与输入上下文快照；
 endpoint = LLM_BASE_URL.rstrip("/") + LLM_HTTP_PATH
 ```
 
-采用 **OpenAI SDK 风格：Base URL 自带 `/v1`**。
+Base URL 包含服务商要求的版本前缀，客户端在其后拼接请求路径。
 
 | 提供方 | `LLM_BASE_URL` | `LLM_HTTP_PATH` | 实际请求 |
 |---|---|---|---|
@@ -65,17 +65,19 @@ endpoint = LLM_BASE_URL.rstrip("/") + LLM_HTTP_PATH
 | `routers/chat.py` | `stream_llm(tools=TOOLS)` | 返回 error 帧 |
 | `routers/papers.py` | `call_llm` | 降级 `generate_fallback_summary()`，响应标 `source:"fallback"` |
 | `server/memory.py` | `call_llm(temperature=0.2, max_tokens=600)` | 不提炼，原样保留 |
-| `chat.py::_summarize` | `call_llm(temperature=0.2, max_tokens=800)` | 不压缩，直接截断 |
-| `agents/service.py` | `llm_client.call_llm()`，导入失败回退本地 `_legacy_call_llm` | 产出 `error` 事件 |
-| `routers/settings.py` | **绕过 LLMClient**，自己用 urllib 打 `/models` 与 ping | — |
+| `context.summarize_history` | 为早期消息生成摘要 | 摘要失败时保留原消息和工具调用配对 |
+| `agents/service.py` | `llm_client.call_llm()`，不可用时抛出 `LLMUnavailableError` | 产出 `error` 事件 |
+| `services/settings.py` | 为用户指定的候选端点，自己用 urllib 打 `/models` 与 ping | — |
 
-**核心原则**：所有 CRUD / 检索 / 版本 / 备份功能都不依赖 LLM。只有「论文总结、Chat、Agent、记忆提炼」四类需要。
+本地 CRUD、关键词检索、版本历史和备份可独立使用。聊天、Agent、论文总结、检索答案生成和记忆提炼等功能需要相应模型。
 
 ---
 
 ## 2. Chat 的 ReAct 循环
 
 `scripts/chat_agent_stream.py` 导出被 `routers/chat.py` 复用的系统提示、`get_chat_tools()`、`execute_tool()` 与 `is_skill_tool()`；历史 `TOOLS` 导出保留，但请求使用最新清单。
+
+模型工具调用的参数应为 JSON 对象，无参调用传 `{}`。Chat、Agent 和聊天 CLI 共用参数校验。传入数组、`null` 或无效 JSON 时，工具调用返回与原调用 ID 配对的 `INVALID_TOOL_ARGUMENTS`，跳过执行和审批。
 
 ### 2.1 Chat 与 Agent 的能力边界
 
@@ -108,7 +110,7 @@ Agent 直接从全局注册表获取工具，再按节点白名单限制执行�
 用户消息
  → 载入会话历史
  → 注入该空间持久记忆（data/memory/<space_id>.md）
- → 估算 token，超过当前模型的 contextWindow（未配置时回落 512000；Agent 另用 AGENT_CONTEXT_TOKEN_LIMIT）时调 LLM 压缩早期历史
+ → 估算 token，超过预算时调 LLM 压缩早期历史。Chat 在模块载入时读取模型的 contextWindow（默认 512000），Agent 另用 AGENT_CONTEXT_TOKEN_LIMIT
  → stream_llm(messages, tools=get_chat_tools())
     ├─ 文本 delta      → SSE data: {"type":"text"}
     └─ tool_calls      → {"type":"tool_start"} → execute_tool() → {"type":"tool_result"}

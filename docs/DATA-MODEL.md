@@ -1,8 +1,7 @@
 # 数据模型与空间隔离
 
 > 实现目录：`scripts/db/`；兼容门面：`scripts/database.py`；引导壳：`backend/server/db.py`。
-> 版本与数量以 `docs/_meta.json` 为准；31 张列入 `SPACE_TABLES` 兼容迁移，其余空间表由各版本 DDL 原生定义。
-> 核对日期：2026-10-10
+> [元数据](./_meta.json)列出应用表及旧表补列清单的数量。
 
 ---
 
@@ -12,8 +11,8 @@
 |---|---|
 | 数据库 | SQLite 单文件，默认 `<项目根>/data/ai_research_os.db` |
 | 覆盖方式 | `DB_PATH`（优先） > `DATA_DIR`/ai_research_os.db > 默认 |
-| 驱动 | `aiosqlite`（异步）；`scripts/obsidian_service.py` 是唯一例外，仍用同步 `sqlite3` |
-| 表数量 | 见 `_meta.json`（全部含 `space_id`） |
+| 驱动 | 业务仓储主要用 `aiosqlite`；备份的 SQLite Online Backup、同步配置读取和部分 RAG 只读查询使用 `sqlite3` |
+| 表数量 | 见 `_meta.json` 的 `tableList`。迁移账本、FTS 虚表和 SQLite 内部表单独管理 |
 | Schema 版本 | `schema_migrations` 为事实源，`PRAGMA user_version` 同步镜像；当前版本 `v8` |
 | 空间迁移 | `SPACE_TABLES` 统一补列/建索引；`cron_run_history` DDL 原生含 `space_id` |
 | 时间戳 | 毫秒级 Unix 时间戳 `int(time.time() * 1000)`；例外：`obsidian_vaults` 的 DDL 默认值是秒级 |
@@ -42,7 +41,7 @@ async def get_db():   # 每次调用新建独立连接，绝不跨协程复用
 
 ### 命名约定
 
-数据库列一律 `snake_case`；每张表配一个 `*_to_dict()` 转换器，输出 **`camelCase`** 给前端（`arxiv_id` → `arxivId`、`local_path` → `localPath`），并在此处对 JSON 列做 `json.loads`。所有读写函数签名都带 `space_id: str = DEFAULT_SPACE`。
+数据库列采用 `snake_case`。仓储转换器会把对外的业务记录转成 `camelCase`（如 `arxiv_id` → `arxivId`）并解码 JSON 列。空间数据的读写显式传入 `space_id`。
 
 ---
 
@@ -72,7 +71,7 @@ experiments experiment_runs version_history conversations chat_messages
 agent_sessions agent_messages agent_generated_files formula_history
 obsidian_vaults obsidian_files agent_runs agent_run_events agent_tool_approvals
 agent_replay_messages agent_teams agent_role_templates agent_run_nodes
-rag_sources rag_documents rag_chunks development_run_steps development_artifacts
+rag_sources rag_documents rag_chunks rag_index_jobs development_run_steps development_artifacts
 ```
 
 **DDL 原生隔离表**：如 `cron_run_history`、`chat_expert_templates`（v7）。自定义专家模板存完整 config JSON，
@@ -105,7 +104,7 @@ CREATE INDEX IF NOT EXISTS idx_<table>_space ON <table>(space_id);
 
 ## 3. 表结构
 
-> 所有表均额外含 `space_id TEXT NOT NULL DEFAULT '__default__'`，下表不再重复列出。
+> 业务记录按空间存储；部署配置 `global_config`、嵌入规格 `rag_embedding_profiles` 和索引写者租约 `rag_worker_lease` 是全局表。
 
 ### 3.1 论文
 
@@ -269,9 +268,9 @@ v5 为 `rag_chunks` 增加待嵌入行的部分索引，避免每批重新遍历
 
 ## 5. 更新语义约定
 
-所有 `update_*` / `delete_*` 函数统一返回 **`rowcount > 0`**。这保证跨空间操作不会误报成功——用 A 空间的 key 去改 B 空间的记录，`WHERE id=? AND space_id=?` 匹配 0 行，返回 `False`，路由层转为 404。
+按空间修改或删除单条记录时，查询条件应同时匹配实体 ID 和 `space_id`。返回布尔值的接口用 `rowcount > 0` 表示成功。例如，删除其他空间的任务会匹配 0 行，仓储返回 `False`，路由返回 404。
 
-> 这是 2026-07-29 空间隔离验收时修复的问题（QA 项 A3）。新增数据表或 CRUD 函数时务必沿用该语义。
+部分仓储有更具体的返回值。`update_agent_team` 返回更新后的团队或 `None`，`delete_old_versions` 返回删除的记录数。
 
 ---
 
@@ -285,7 +284,7 @@ pytest tests/backend/infrastructure/test_imports.py
 pytest tests/backend/agents/test_runtime.py
 
 # LLM 可达性与状态端点（不触网）
-pytest tests/backend/infrastructure/test_optional_dependencies.py -k llm-status
+pytest tests/backend/infrastructure/test_optional_dependencies.py -k llm_status
 
 # 显式迁移账本、幂等、校验和、未来版本拒绝与事务回滚
 pytest tests/backend/infrastructure/test_migrations.py -k schema-migrations

@@ -89,7 +89,8 @@ class ChatGenerationManager {
    * UI 收不到流式更新与终态刷新（表现：旧回复被本地移除、新回复不出现）。
    * 仅重置生成运行时状态，subscribers 保持不动。
    */
-  clear(conversationId: string) {
+  clear(conversationId: string, expected?: ActiveGeneration) {
+    if (expected && this.active.get(conversationId) !== expected) return
     const t = this.timers.get(conversationId)
     if (t) {
       clearTimeout(t)
@@ -162,6 +163,7 @@ class ChatGenerationManager {
       target: conversationId,
     })
 
+    this.notify(conversationId)
     return this.run(state, messagesForLLM, controller.signal, rag)
   }
 
@@ -326,7 +328,7 @@ class ChatGenerationManager {
       if (!reasoningRef.length && !ragSourcesRef.length && !retrievalRef) {
         assistantMessage.metadata = undefined
       }
-      await addMessageAPI(conversationId, assistantMessage)
+      if (!await addMessageAPI(conversationId, assistantMessage)) throw new Error('保存回答失败')
       state.finalMessage = assistantMessage
       state.status = state.hadError ? 'failed' : 'completed'
       useGenerationStore.getState().setStatus(state.genId, state.status)

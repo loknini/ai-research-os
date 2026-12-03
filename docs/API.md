@@ -1,6 +1,6 @@
 # API 参考
 
-> 版本与路由数以 `docs/_meta.json` 为准（当前 22 个 Router，含 health）；运行时以 FastAPI `/docs` 为准。核对日期：2026-09-28
+> [元数据](./_meta.json)统计挂载的 Router 模块。每个 HTTP 端点的请求与响应模型见运行时 `/openapi.json`。
 > 交互式文档：`http://localhost:8000/docs`
 
 ---
@@ -15,7 +15,7 @@
 X-Space-Key: <你的空间口令>
 ```
 
-服务端 `trim + lower` 归一化后直接作为 `space_id`。缺失或长度 < 4 → `400 SPACE_REQUIRED`。
+服务端去除首尾空白并转为小写，直接将结果作为 `space_id`。空间键缺失或归一化后少于 4 个字符时返回 HTTP 400，响应的 `error` 为 `HTTP_ERROR`，`message` 说明具体原因。
 前端请求统一经过 `services/api.ts`，由 transport 注入空间键；业务调用方无需手动设置。
 
 ### 管理头
@@ -33,7 +33,7 @@ X-Admin-Token: <ADMIN_TOKEN>
 ### 响应格式
 
 成功响应各接口自定义（多数为 `{success: true, data: ...}` 或直接返回数据）。
-错误响应统一为：
+`APIError`、业务代码抛出的 `HTTPException` 和未捕获的服务端异常使用以下格式。请求参数未通过 FastAPI 校验时，通常返回 422 和包含校验详情的 `detail` 数组。
 
 ```json
 { "success": false, "error": "NOT_FOUND", "message": "论文不存在" }
@@ -43,7 +43,7 @@ X-Admin-Token: <ADMIN_TOKEN>
 
 ### 命名风格
 
-请求体与响应体字段一律 **camelCase**（数据库内部是 snake_case，由 `*_to_dict()` 转换）。
+许多业务字段使用 camelCase。Chat 请求和 SSE 事件也使用 snake_case，例如请求里的 `rag_enabled`、`rag_source_ids` 和事件里的 `estimated_tokens`。调用方按对应接口的模型或事件格式传值。
 
 ---
 
@@ -53,7 +53,7 @@ X-Admin-Token: <ADMIN_TOKEN>
 |---|---|---|
 | GET | `/api/healthz` | 存活探针。返回 version、DB 路径与是否存在。零外部依赖，任何时候都应 200 |
 | GET | `/api/llm/status` | LLM 配置与可达性。30s TTL 缓存，探测走 `asyncio.to_thread` 不阻塞事件循环 |
-| GET | `/` | 服务元信息 `{success, name, version, docs, health}` |
+| GET | `/` | 存在 `frontend/dist/` 时由静态站点返回前端页面，缺少构建目录时返回服务元信息 JSON |
 
 ---
 
@@ -202,7 +202,7 @@ DAG 运行还会发送 `node_queued` / `node_start` / `node_complete` / `node_fa
 
 流末尾输出 `data: [DONE]`。前端解析器同时兼容早期无 `data:` 前缀的历史格式。
 
-**特性**：多轮工具循环（ReAct）、超限时自动 LLM 压缩历史（阈值 `CONTEXT_TOKEN_LIMIT=16000` / Agent 另用 `AGENT_CONTEXT_TOKEN_LIMIT=24000`，实现位于 `backend/server/context.py` 与 `backend/server/agents/service.py`）、注入该空间的持久记忆、`/skill` 命令短路直接调用技能。切 Hub 不中断靠前端 `chatGenerationManager` 单例（前端级后台），非服务端后台。
+Chat 支持多轮工具调用（ReAct）、空间记忆与 `/skill` 命令。估算上下文超限时，后端调用 LLM 压缩历史。Chat 在载入 `backend/server/context.py` 时读取模型的 `contextWindow`，默认回落为 512000 tokens。Agent 单独读取 `AGENT_CONTEXT_TOKEN_LIMIT`，默认 24000。切换 Hub 时，前端单例 `chatGenerationManager` 继续接收生成事件。
 
 ---
 
@@ -212,11 +212,12 @@ DAG 运行还会发送 `node_queued` / `node_start` / `node_complete` / `node_fa
 |---|---|---|
 | GET | `/api/papers?limit=100&offset=0` | 论文列表 |
 | POST | `/api/papers/fetch` | 从 arXiv 抓取并入库，返回 `{papers, inserted, count, total}`。兼容 query 参数（`?max=10&keywords=...`，前端契约）与 JSON body（`{"query", "keywords": [...], "max_results"}`）；query 优先 |
+| POST | `/api/papers/batch` | 批量导入所选论文，按当前空间的 arXiv ID 去重 |
 | DELETE | `/api/papers/{paper_id}` | 删除 |
 | POST | `/api/papers/{paper_id}/download` | 下载 PDF 到 `data/papers/<space_id>/pdfs/` 并回写 `localPath` |
 | GET | `/api/papers/{arxiv_id}/pdf` | 懒下载并以内联 `application/pdf` 流返回，供 PDF.js 预览 |
 | POST | `/api/papers/{paper_id}/summarize` | AI 总结；LLM 不可用时降级为规则摘要，响应含 `source: "llm" \| "fallback"` |
-| POST | `/api/papers/{paper_id}/bibtex` | 为论文生成并保存 BibTeX |
+| POST | `/api/papers/{paper_id}/bibtex` | 保存请求体提交的 BibTeX 到论文记录 |
 
 ---
 
@@ -331,11 +332,17 @@ Chat 请求可携带 `conversationId`，后端按当前空间读取专家快照�
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/settings/llm` | 读取 LLM 配置（apiKey 掩码） |
-| POST | `/api/settings/llm` | 保存：① 热改配置单例 ② 同步 `os.environ` ③ upsert 项目根 `.env` |
+| POST | `/api/settings/llm` | 保存部署配置到 SQLite，刷新当前 Worker 缓存并更新项目根 `.env` |
 | GET | `/api/settings/llm/models?baseUrl=&apiKey=` | 拉取模型列表，兼容 OpenAI `data[].id` 与 Ollama `models[].name`，去重保序 |
 | POST | `/api/settings/llm/test` | 发一条 `max_tokens=1` 的 ping，报告延迟；对 401/403/404/429 给出中文诊断 |
+| GET / POST | `/api/settings/integration` | 读取或保存部署级集成设置 |
+| GET / POST | `/api/settings/rag` | 读取或保存 RAG 清洗、精排与相关性阈值 |
+| GET | `/api/settings/embed-local-models` | 列出本地嵌入模型 |
+| POST | `/api/settings/embed-download` | 请求下载嵌入模型 |
+| GET | `/api/settings/embed-download-status` | 查询模型下载状态 |
+| GET | `/api/settings/embed-download-active` | 查询正在进行的模型下载 |
 
-> 全局配置：`global_config` 表为准，多 worker 5s 内热可见（TTL 缓存+DB），已写 `.env` 冷备；内网中任何空间均可修改，无需重启。
+LLM 有效配置优先读取 `global_config`。其他 Worker 在 5 秒缓存过期后的下次读取使用新值。远程管理请求需要 `X-Admin-Token`。
 
 ---
 
@@ -352,7 +359,7 @@ Chat 请求可携带 `conversationId`，后端按当前空间读取专家快照�
 
 ## 15. SwanLab `swanlab.py` — prefix `/api/swanlab` · 受保护的全局管理接口
 
-全部经 `run_script("swanlab_api.py", ...)` subprocess 执行。
+这些路由通过子进程执行 `scripts.swanlab_api`。当前脚本会在模块导入时报错，影响状态、缓存和远程操作。复现方式见[技术债清单](./TECH-DEBT.md#swanlab-脚本入口)。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
@@ -381,8 +388,7 @@ Chat 请求可携带 `conversationId`，后端按当前空间读取专家快照�
 
 ## 17. 公式识别 `formula.py` — prefix `/api/formula`
 
-识别、历史读取与统计保留 `formula_service.py` 兼容入口，通过 `SPACE_ID` 传空间；
-更新/删除直接走共享异步数据库层与 busy retry，避免子进程争用 SQLite 写锁。
+识别、历史读取与统计由 `scripts.formula_service` 子进程处理，路由通过 `SPACE_ID` 传入空间。历史记录的更新和删除由 HTTP 路由直接调用公式仓储，CLI 也调用同一仓储，共用字段映射、空间过滤与 SQLite 锁重试。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|

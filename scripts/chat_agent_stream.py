@@ -316,20 +316,6 @@ def _legacy_execute_tool(tool_name: str, parameters: dict, space_id: str | None 
         return {"success": False, "message": f"执行失败: {str(e)}"}
 
 
-def _safe_json(arguments) -> dict:
-    """将工具参数归一化为 dict（兼容已解析对象与增量 JSON 字符串）。"""
-    if isinstance(arguments, dict):
-        return arguments
-    if isinstance(arguments, str):
-        if not arguments.strip():
-            return {}
-        try:
-            return json.loads(arguments)
-        except json.JSONDecodeError:
-            return {}
-    return arguments if isinstance(arguments, dict) else {}
-
-
 def _legacy_stream(messages: list, tools=None):
     """独立 CLI 回退：委托唯一 LLM 客户端（避免与 llm.py 重复）。"""
     try:
@@ -360,49 +346,31 @@ def _run_stream(formatted_messages: list, streamer) -> None:
         return
 
     if collected:
+        from backend.server.tool_calls import invalid_tool_arguments, parse_tool_arguments, tool_response_messages
+
         results = []
         for call in collected:
             name = call.get("name")
-            params = _safe_json(call.get("arguments", {}))
-            # 输出工具开始执行
-            print(json.dumps({
-                "type": "tool_start",
-                "tool": name,
-                "parameters": params,
-            }, ensure_ascii=False), flush=True)
-            # 执行工具
-            result = execute_tool(name, params)
+            params = parse_tool_arguments(call.get("arguments"))
+            if params is None:
+                result = invalid_tool_arguments()
+            else:
+                print(json.dumps({
+                    "type": "tool_start",
+                    "tool": name,
+                    "parameters": params,
+                }, ensure_ascii=False), flush=True)
+                result = execute_tool(name, params)
             # 输出工具执行结果
             print(json.dumps({
                 "type": "tool_result",
                 "tool": name,
                 "result": result,
             }, ensure_ascii=False), flush=True)
-            results.append((call.get("id", ""), name, result, call.get("arguments", {})))
+            results.append((call, result))
 
         # 构造第二轮对话：把助手消息（含 tool_calls）与工具结果回灌给模型
-        updated_messages = list(formatted_messages)
-        updated_messages.append({
-            "role": "assistant",
-            "content": assistant_text,
-            "tool_calls": [
-                {
-                    "id": cid,
-                    "type": "function",
-                    "function": {
-                        "name": cname,
-                        "arguments": json.dumps(_safe_json(args), ensure_ascii=False),
-                    },
-                }
-                for (cid, cname, _res, args) in results
-            ],
-        })
-        for cid, cname, res, _args in results:
-            updated_messages.append({
-                "role": "tool",
-                "tool_call_id": cid,
-                "content": json.dumps(res, ensure_ascii=False),
-            })
+        updated_messages = [*formatted_messages, *tool_response_messages(assistant_text, results)]
 
         # 第二轮：仅消费文本增量（工具已在上一轮执行）
         try:

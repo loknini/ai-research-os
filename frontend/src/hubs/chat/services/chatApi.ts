@@ -1,5 +1,6 @@
 import type { RagRetrieval } from '@/types/rag'
 import { apiRequest, openEventStream } from '@/services/api'
+import { generateId } from '@/utils'
 import { Conversation, Message, ToolResult, RagSource, TokenUsage } from '../types'
 import { messageSkill } from '../utils/skillSelection'
 
@@ -233,7 +234,13 @@ const fetchConversationDetail = async (id: string): Promise<Conversation | null>
   return null
 }
 
-const createConversationAPI = async (conversation: Conversation): Promise<Conversation | null> => {
+const createConversationAPI = async (initial?: Conversation): Promise<Conversation | null> => {
+  const now = Date.now()
+  const conversation: Conversation = initial ?? {
+    id: generateId(), title: '新对话', createdAt: now, updatedAt: now,
+    messages: [{ id: generateId(), role: 'system', timestamp: now,
+      content: '你是 AI Research OS 的 AI 助手，专门帮助研究人员管理论文、任务、项目和实验。' }],
+  }
   const response = await apiRequest('/api/conversations', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
