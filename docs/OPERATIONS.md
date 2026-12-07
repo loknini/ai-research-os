@@ -37,9 +37,26 @@ PyMuPDF>=1.24           faiss-cpu==1.15.0     numpy>=1.25,<3
 
 ### 2.1 一键脚本（推荐）
 
+#### 本机首次启动
+
+准备 Python 3.12 和 Node.js 22（含 npm）。下载并解压[项目源码](https://github.com/loknini/ai-research-os/archive/refs/heads/main.zip)，在解压后的项目目录打开终端。使用 Git 获取源码时可执行以下命令。
+
+```bash
+git clone https://github.com/loknini/ai-research-os.git
+cd ai-research-os
+```
+
+| 系统 | 启动 | 停止 |
+|---|---|---|
+| Windows | `.\start.bat` | `.\stop.bat` |
+| macOS / Linux | `bash start.sh` | 在启动终端按 `Ctrl+C` |
+
+首次启动会下载依赖。服务就绪后在浏览器打开 [http://localhost:5173](http://localhost:5173)，输入至少 4 个字符的空间口令，例如 `my-lab`。Windows 默认在后台运行，若 5173 端口已被占用，请打开启动器显示的前端地址。
+
+#### 其他启动参数
+
 ```powershell
 # Windows
-.\start.bat                      # 后端 :8000 + 前端 :5173；默认后台运行且不弹新终端
 .\start.bat -SkipFrontend        # 仅后端
 .\start.bat -SkipBackend         # 仅前端
 .\start.bat --help               # 查看全部启动选项
@@ -47,16 +64,14 @@ PyMuPDF>=1.24           faiss-cpu==1.15.0     numpy>=1.25,<3
 .\start.bat -ApiWorkers 4        # 交互模式可指定；Windows 后台模式固定单 worker
 .\start.bat -DataDir "$HOME\Sync\airos-data"   # 覆盖数据目录
 .\start.bat -ShowTerminals         # 调试时为前后端分别打开可见终端
-.\stop.bat                       # 停止服务
 .\stop.bat -LogDir ".\logs-local" # 启动时使用了自定义日志目录的示例
 ```
 
-Windows 后台模式会把进程和实际端口记在日志目录下的 `state/`。前端端口已被占用时，启动器会显示改用的端口。停止时使用与启动时相同的 `-LogDir` 即可。
+Windows 后台模式会把进程和实际端口记在日志目录下的 `state/`。停止时使用与启动时相同的 `-LogDir` 即可。
 
 ```bash
 # Linux / macOS
-./start.sh
-./start.sh --data-dir ~/Sync/airos-data
+bash start.sh --data-dir ~/Sync/airos-data
 ```
 
 脚本首次运行会在项目根创建 `.venv`；每次启动会按 `backend/requirements.txt` 内容指纹和直接依赖导入结果检查环境，requirements 变化或包缺失时自动补装。依赖始终安装在 `.venv`，**不污染系统全局 Python**（仅创建 venv 那一刻用全局解释器）。
@@ -182,7 +197,7 @@ Knowledge Hub 的“添加 Vault”浏览的是**后端所在机器**的目录�
 ```
 
 ```bash
-./start.sh --data-dir ~/Sync/airos-data
+bash start.sh --data-dir ~/Sync/airos-data
 ```
 
 配合 **Syncthing**（开源、去中心化、不绑云账号）在两台机器间实时同步该目录，即可实现「单数据源」，从根上消灭「哪边才是最新」的问题。步骤：两台都装 Syncthing → 添加同一个同步文件夹并互加设备 ID → 启动时把 `DATA_DIR` 指过去。

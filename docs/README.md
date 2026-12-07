@@ -23,6 +23,12 @@ flowchart TB
 | 启动、配置、备份、排障 | [OPERATIONS.md](./OPERATIONS.md) |
 | 技术债 | [TECH-DEBT.md](./TECH-DEBT.md) |
 
+## 参与开发
+
+从 `main` 新建分支，按改动使用 `feat/`、`fix/` 或 `docs/` 前缀。提交说明沿用 Conventional Commits，例如 `fix(chat): 修复消息重复发送`。目录、命名和数据库迁移约定见[协作指南](../AGENTS.md)。
+
+提交前运行前端验证、Python 语法检查和后端核心回归。发起 Pull Request 时说明动机、改动和验证方式，至少一位维护者审阅通过后合并。提交 Bug 报告时请附复现步骤、环境和相关日志。[验证命令与 CI 门禁](./OPERATIONS.md#7-验收脚本)
+
 ## 约定
 
 - 空间头 `X-Space-Key`（`trim+lower`），处理器级 `Depends(get_space_id)`，非中间件。
