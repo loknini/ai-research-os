@@ -215,6 +215,7 @@ async def clear_rag_generation(source_id: str, space_id: str, generation_id: str
             return total
         async def _clear_batch() -> int:
             async with get_db(busy_timeout_ms=30000) as conn:
+                await conn.execute("BEGIN IMMEDIATE")
                 rows = await _fetchall(
                     conn,
                     f"SELECT id FROM rag_chunks WHERE source_id = ? AND space_id = ? AND {gen_clause} LIMIT ?",
@@ -282,6 +283,9 @@ async def clear_rag_chunks(source_id: str, space_id: str = DEFAULT_SPACE,
 
     async def _clear_batch() -> int:
         async with get_db(busy_timeout_ms=30000) as conn:
+            # Reserve the writer before selecting IDs so concurrent cleaners cannot
+            # claim the same batch or delete FTS entries for a replaced chunk.
+            await conn.execute("BEGIN IMMEDIATE")
             rows = await _fetchall(
                 conn, 'SELECT id FROM rag_chunks WHERE source_id = ? AND space_id = ? LIMIT ?',
                 (source_id, space_id, batch_size))
@@ -1210,6 +1214,7 @@ async def delete_rag_document(doc_id: str, space_id: str = DEFAULT_SPACE) -> boo
     """删除单文档 + 其切片（论文删除级联用）。FTS 显式同步，FAISS 变更由事务触发器记录。"""
     try:
         async with get_db() as conn:
+            await conn.execute("BEGIN IMMEDIATE")
             rows = await _fetchall(
                 conn, 'SELECT id FROM rag_chunks WHERE doc_id = ? AND space_id = ?',
                 (doc_id, space_id))

@@ -16,7 +16,9 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import patch
 
 from tests.backend._cases import PROJECT_ROOT as PROJECT
 
@@ -447,8 +449,8 @@ async def main() -> None:
         if _orig_app_port is not None:
             _os.environ["APP_PORT"] = _orig_app_port
 
-    # 18) 分批清空抗争用：1500 切片 + 并发写 hammer 下完整清掉、无异常
-    import threading as _th2
+    # 18) 清理 1500 个切片时遇到独立写事务，释放锁后重试并清空所有批次。
+    from scripts.db.repos import rag as rag_repo
     await database.create_rag_source("src-big", SPACE, "src-big", [], True, [], status="ready")
     await database.create_rag_document("doc-big", SPACE, "src-big", "/tmp/big.txt",
                                        "big.txt", "txt", 100, 1, 60000, 0)
@@ -457,32 +459,28 @@ async def main() -> None:
              "page_start": 1, "page_end": 1, "char_start": i, "char_end": i + 10,
              "embedding": None, "token_count": 5} for i in range(1500)]
     assert await database.insert_rag_chunks(_big, SPACE) == 1500
-    _stop_hammer = _th2.Event()
+    lock_observed = False
+    async with database.get_db() as writer:
+        await writer.execute("UPDATE rag_sources SET updated_at = 1 WHERE id = ? AND space_id = ?",
+                             ("src-big", SPACE))
 
-    def _hammer() -> None:
-        import sqlite3 as _sq3
-        con = _sq3.connect(str(database.DB_PATH), timeout=30.0)
-        try:
-            con.execute("PRAGMA journal_mode=WAL")
-            _i = 0
-            while not _stop_hammer.is_set():
-                try:
-                    con.execute("UPDATE rag_sources SET updated_at = ? WHERE id = ?",
-                                (_i, "src-big"))
-                    con.commit()
-                except Exception:
-                    pass
-                _i += 1
-        finally:
-            con.close()
+        @asynccontextmanager
+        async def no_busy_wait(**_options):
+            nonlocal lock_observed
+            try:
+                async with database.get_db(busy_timeout_ms=0) as conn:
+                    yield conn
+            except sqlite3.OperationalError as error:
+                # SQLite 已返回真实的锁冲突。释放独立连接的写锁，让生产重试代码接管。
+                if database._is_locked_error(error) and not lock_observed:
+                    lock_observed = True
+                    await writer.commit()
+                raise
 
-    _ht = _th2.Thread(target=_hammer, daemon=True)
-    _ht.start()
-    try:
-        _cleared = await database.clear_rag_chunks("src-big", SPACE)
-    finally:
-        _stop_hammer.set()
-        _ht.join(timeout=10)
+        with patch.object(rag_repo, "get_db", no_busy_wait):
+            _cleared = await asyncio.wait_for(
+                database.clear_rag_chunks("src-big", SPACE, batch_size=500), timeout=30)
+    assert lock_observed, "清理切片没有触发预期的 SQLite 写锁冲突"
     assert _cleared == 1500, _cleared
     _rest = [c for c in await database.get_rag_chunks_for_retrieval(SPACE) if c["sourceId"] == "src-big"]
     assert not _rest, len(_rest)
