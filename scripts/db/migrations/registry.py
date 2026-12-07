@@ -13,6 +13,8 @@ from . import v0005_rag_index_io
 from . import v0006_rag_faiss
 from . import v0007_chat_experts
 from . import v0008_chat_attachments
+from . import v0009_chat_task_routes
+from . import v0010_chat_task_route_runs
 from ..schema import validate_schema
 
 
@@ -91,6 +93,20 @@ def build_migrations(
             checksum=v0008_chat_attachments.CHECKSUM,
             upgrade=v0008_chat_attachments.upgrade,
             validate=v0008_chat_attachments.validate,
+        ),
+        Migration(
+            version=v0009_chat_task_routes.VERSION,
+            name=v0009_chat_task_routes.NAME,
+            checksum=v0009_chat_task_routes.CHECKSUM,
+            upgrade=v0009_chat_task_routes.upgrade,
+            validate=v0009_chat_task_routes.validate,
+        ),
+        Migration(
+            version=v0010_chat_task_route_runs.VERSION,
+            name=v0010_chat_task_route_runs.NAME,
+            checksum=v0010_chat_task_route_runs.CHECKSUM,
+            upgrade=v0010_chat_task_route_runs.upgrade,
+            validate=v0010_chat_task_route_runs.validate,
         ),
     )
 

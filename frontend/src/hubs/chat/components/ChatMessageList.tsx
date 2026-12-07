@@ -13,7 +13,10 @@ import { MessageAttachments } from './ChatAttachments'
 import { messageSkill } from '../utils/skillSelection'
 import { extractTextFromContent } from '../messageUtils'
 
+import { TaskRoutingReceipt, type ResolveRoute } from './TaskRouting'
+
 interface ChatMessageListProps {
+  onResolveRoute: ResolveRoute
   scrollRef: RefObject<HTMLDivElement>
   conversation: Conversation | null
   onSuggestedPrompt: (prompt: string) => void
@@ -38,6 +41,7 @@ interface ChatMessageListProps {
 }
 
 export function ChatMessageList({
+  onResolveRoute,
   scrollRef,
   conversation,
   onSuggestedPrompt,
@@ -203,6 +207,8 @@ export function ChatMessageList({
                         'flex flex-wrap items-center gap-1',
                         message.role === 'user' ? 'justify-end' : 'justify-start'
                       )}>
+                        <TaskRoutingReceipt message={message} leaf={conversation.currentLeafId === message.id}
+                          busy={isGenerating} onChoose={onResolveRoute} />
                         {/* 分支导航：< N/M > —— 有兄弟版本时始终可见 */}
                         {(message.siblingCount ?? 1) > 1 && (
                           <div

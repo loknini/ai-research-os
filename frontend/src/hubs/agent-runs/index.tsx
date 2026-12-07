@@ -1,5 +1,6 @@
 import { apiRequest } from '@/services/api'
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { useAppStore } from '@/stores/appStore'
 import { Header } from '@/components/layout/header'
 import { Card, CardContent } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -8,7 +9,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { MarkdownPreview } from '@/components/ui/markdown-editor'
 import { cn } from '@/utils'
 import { toast } from '@/components/ui/toast'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { RunGraph } from './components/RunGraph'
 import { DAG_NAME_MAP } from '@/utils/agentNodes'
 import {
@@ -161,15 +162,27 @@ function relTime(ms?: number) {
 }
 
 export default function AgentRunsHub() {
+  const spaceKey = useAppStore(state => state.spaceKey)
+  return <RunHistory key={spaceKey} />
+}
+
+type DetailTab = 'events' | 'approvals' | 'replay'
+
+function RunHistory() {
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
   const [runs, setRuns] = useState<RunSummary[]>([])
   const [loading, setLoading] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [detail, setDetail] = useState<{ run: RunSummary; events: RunEvent[]; nodes: RunNode[]; primaryOutput?: unknown } | null>(null)
+  const currentRun = useRef<string | null>(null)
+  const approvalRequest = useRef(0)
+  const approvalsTabButton = useRef<HTMLButtonElement>(null)
+  const [detail, setDetail] = useState<{ run: RunSummary; events: RunEvent[]; nodes: RunNode[]; pendingApprovals: ApprovalRecord[]; primaryOutput?: unknown } | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
-  const [detailTab, setDetailTab] = useState<'events' | 'approvals' | 'replay'>('events')
+  const [detailTab, setDetailTab] = useState<DetailTab>('events')
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([])
   const [approvalsLoading, setApprovalsLoading] = useState(false)
+  const [approvalError, setApprovalError] = useState(false)
   const [replay, setReplay] = useState<ReplayMessage[]>([])
   const [replayLoading, setReplayLoading] = useState(false)
   const [replayLoaded, setReplayLoaded] = useState(false)
@@ -208,10 +221,8 @@ export default function AgentRunsHub() {
     try {
       const resp = await apiRequest(`/api/agent/runs/${id}`)
       const data = await resp.json()
-      if (data.success) {
-        setDetail({ run: data.run, events: data.events || [], nodes: data.nodes || [], primaryOutput: data.primaryOutput })
-        // pendingApprovals 由 GET /runs/{id} 直接返回，审批面板再拉全量历史
-        setApprovals(data.pendingApprovals || [])
+      if (data.success && currentRun.current === id) {
+        setDetail({ run: data.run, events: data.events || [], nodes: data.nodes || [], pendingApprovals: data.pendingApprovals || [], primaryOutput: data.primaryOutput })
         return true
       }
     } catch {
@@ -220,35 +231,70 @@ export default function AgentRunsHub() {
     return false
   }, [])
 
-  const openDetail = useCallback(async (id: string) => {
+  const openDetail = useCallback(async (id: string, tab: DetailTab = 'events') => {
+    currentRun.current = id
     setSelectedId(id)
+    setDetail(null)
+    setApprovals([])
+    setApprovalError(false)
     setShowOutput(false)
     setDetailLoading(true)
-    setDetailTab('events')
+    setDetailTab(tab)
     setReplayLoaded(false)
     setReplay([])
     setSelectedNodeId(null)
     try {
       const ok = await fetchDetail(id)
-      if (!ok) toast({ title: '加载运行详情失败', variant: 'error' })
+      if (!ok && currentRun.current === id) toast({ title: '加载运行详情失败', variant: 'error' })
     } finally {
-      setDetailLoading(false)
+      if (currentRun.current === id) setDetailLoading(false)
     }
   }, [fetchDetail])
 
+  useEffect(() => {
+    const runId = searchParams.get('run')
+    if (!runId) return
+    void openDetail(runId, searchParams.get('tab') === 'approvals' ? 'approvals' : 'events')
+    const remaining = new URLSearchParams(searchParams)
+    remaining.delete('run')
+    remaining.delete('tab')
+    setSearchParams(remaining, { replace: true })
+  }, [openDetail, searchParams, setSearchParams])
+
   // 审批历史（全量，含已决策项）
   const loadApprovals = useCallback(async (id: string) => {
+    if (currentRun.current !== id) return
+    const request = ++approvalRequest.current
+    const isCurrent = () => currentRun.current === id && request === approvalRequest.current
     setApprovalsLoading(true)
+    setApprovalError(false)
     try {
       const resp = await apiRequest(`/api/agent/runs/${id}/approvals`)
       const data = await resp.json()
-      if (data.success) setApprovals(data.approvals || [])
+      if (!data.success) throw new Error('加载审批记录失败')
+      if (isCurrent()) setApprovals(data.approvals || [])
     } catch {
-      toast({ title: '加载审批记录失败', variant: 'error' })
+      if (isCurrent()) setApprovalError(true)
     } finally {
-      setApprovalsLoading(false)
+      if (isCurrent()) setApprovalsLoading(false)
     }
   }, [])
+
+  // 只在进入审批页或待批集合发生变化时查询全量历史。
+  const pendingIds = detail?.pendingApprovals.map(item => item.id).sort().join(',')
+  useEffect(() => {
+    if (detailTab === 'approvals' && selectedId && pendingIds !== undefined) void loadApprovals(selectedId)
+  }, [detailTab, selectedId, pendingIds, loadApprovals])
+
+  const loadedRunId = detail?.run.id
+  useEffect(() => {
+    if (loadedRunId && detailTab === 'approvals') approvalsTabButton.current?.focus()
+  }, [loadedRunId, detailTab])
+
+  function closeDetail() {
+    currentRun.current = null
+    setSelectedId(null)
+  }
 
   // 可重放会话日志（按 phase/round 分组，懒加载）
   const loadReplay = useCallback(async (id: string) => {
@@ -257,6 +303,7 @@ export default function AgentRunsHub() {
     try {
       const resp = await apiRequest(`/api/agent/runs/${id}/replay`)
       const data = await resp.json()
+      if (currentRun.current !== id) return
       if (data.success) {
         setReplay(data.replay || [])
         setReplayLoaded(true)
@@ -264,9 +311,9 @@ export default function AgentRunsHub() {
         toast({ title: data.message || '加载回放失败', variant: 'error' })
       }
     } catch {
-      toast({ title: '加载回放失败', variant: 'error' })
+      if (currentRun.current === id) toast({ title: '加载回放失败', variant: 'error' })
     } finally {
-      setReplayLoading(false)
+      if (currentRun.current === id) setReplayLoading(false)
     }
   }, [replayLoaded])
 
@@ -426,7 +473,7 @@ export default function AgentRunsHub() {
       {/* 详情弹窗（A2 全屏居中 92vh，小屏 95vw） */}
       {selectedId && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-          <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" onClick={() => setSelectedId(null)} />
+          <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" onClick={closeDetail} />
           <div className="relative w-[96vw] max-w-[1400px] h-[94vh] glass rounded-2xl border border-border/50 shadow-2xl flex flex-col overflow-hidden min-h-0">
             <div className="flex items-center justify-between p-4 border-b shrink-0">
               <div className="min-w-0">
@@ -443,7 +490,7 @@ export default function AgentRunsHub() {
                 >
                   查看输出成果
                 </Button>
-                <Button variant="ghost" size="icon" onClick={() => setSelectedId(null)}>
+                <Button variant="ghost" size="icon" aria-label="关闭运行详情" onClick={closeDetail}>
                   <X className="w-4 h-4" />
                 </Button>
               </div>
@@ -531,9 +578,9 @@ export default function AgentRunsHub() {
                         return (
                           <button
                             key={tab.key}
+                            ref={tab.key === 'approvals' ? approvalsTabButton : undefined}
                             onClick={() => {
                               setDetailTab(tab.key)
-                              if (tab.key === 'approvals') loadApprovals(selectedId)
                               if (tab.key === 'replay') loadReplay(selectedId)
                             }}
                             className={cn(
@@ -545,7 +592,7 @@ export default function AgentRunsHub() {
                           >
                             <Icon className="w-3.5 h-3.5" />
                             {tab.label}
-                            {tab.key === 'approvals' && approvals.some(a => a.status === 'pending') && (
+                            {tab.key === 'approvals' && detail.pendingApprovals.length > 0 && (
                               <span className="w-2 h-2 rounded-full bg-amber-500" />
                             )}
                           </button>
@@ -577,7 +624,12 @@ export default function AgentRunsHub() {
 
                     {detailTab === 'approvals' && (
                       <ScrollArea className="flex-1 min-h-0" style={{ minHeight: 160 }}>
-                        {approvalsLoading && approvals.length === 0 ? (
+                        {approvalError ? (
+                          <div className="py-10 text-center text-sm" role="status">
+                            无法读取审批记录
+                            <Button variant="link" onClick={() => void loadApprovals(selectedId)}>重试</Button>
+                          </div>
+                        ) : approvalsLoading && approvals.length === 0 ? (
                           <div className="flex items-center justify-center py-10 text-muted-foreground">
                             <Loader2 className="w-5 h-5 animate-spin mr-2" />
                             加载中...
@@ -625,7 +677,12 @@ export default function AgentRunsHub() {
                 </div>
 
               </>
-            ) : null}
+            ) : (
+              <div className="flex-1 flex items-center justify-center gap-2 text-sm" role="status">
+                无法读取此运行的详情
+                <Button variant="link" onClick={() => void openDetail(selectedId, detailTab)}>重试</Button>
+              </div>
+            )}
           </div>
 
           {/* 输出成果二级悬浮窗（保存后不自动关闭） */}

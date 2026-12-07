@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/utils'
 import { ThemeToggle } from '@/components/layout/theme-toggle'
+import { ActivityOverview } from '@/components/agent/ActivityOverview'
 import { Loader2, ChevronLeft, ChevronRight, Atom } from 'lucide-react'
 // 导航 manifest：一级导航结构统一由配置文件驱动，新增业务域只需改 navigation.ts
 import { navGroups } from '@/config/navigation'
@@ -15,7 +16,7 @@ const COLLAPSED_WIDTH = 72
 const AUTO_COLLAPSE_THRESHOLD = 110
 
 export function Sidebar() {
-  const { isConnected, isConnecting, sidebarCollapsed: preferredCollapsed, sidebarWidth, toggleSidebar, setSidebarCollapsed, setSidebarWidth } = useAppStore()
+  const { isConnected, isConnecting, spaceKey, sidebarCollapsed: preferredCollapsed, sidebarWidth, toggleSidebar, setSidebarCollapsed, setSidebarWidth } = useAppStore()
   const [narrowScreen, setNarrowScreen] = useState(() =>
     typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches)
   const sidebarCollapsed = preferredCollapsed || narrowScreen
@@ -186,6 +187,7 @@ export function Sidebar() {
           sidebarCollapsed ? 'p-3 flex flex-col items-center' : 'p-4'
         )}
       >
+        <ActivityOverview key={spaceKey} collapsed={sidebarCollapsed} />
         <div
           className={cn(
             'rounded-lg bg-muted',

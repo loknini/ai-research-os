@@ -96,7 +96,7 @@
 | **Formula Hub** | 公式 OCR → LaTeX | ✅ 已实现 |
 | **Citation Hub** | 引用检索与 BibTeX 生成 | ✅ 已实现 |
 | **Settings Hub** | LLM/SwanLab 配置、数据备份迁移 | ✅ 已实现 |
-| **Agent Runs** | 后台运行历史、进度、完成提醒 | ✅ 已实现 |
+| **Agent Runs** | 侧边栏跨任务状态总览、后台运行历史、工具审批、完成提醒 | ✅ 已实现 |
 | **Expert Teams** | 可视化 DAG、角色模板、导入导出 | ✅ 已实现 |
 | **Cron** | 定时命令、Agent 运行和 arXiv 抓取 | ✅ 已实现 |
 

@@ -8,8 +8,12 @@ import { AttachmentDrafts, ChatFilePicker, FileDropZone } from './ChatAttachment
 import { useSlashCommands } from '../hooks/useSlashCommands'
 import { SlashCommandMenu } from './SlashCommandMenu'
 import { SkillTag } from './SkillTag'
+import { TaskRoutingControls } from './TaskRouting'
+import type { RouteChoice } from '../services/taskRouting'
 
 interface ChatComposerProps {
+  routeChoice: RouteChoice
+  onRouteChoice: (choice: RouteChoice) => void
   inputRef: RefObject<HTMLTextAreaElement>
   input: string
   onInputChange: Dispatch<SetStateAction<string>>
@@ -26,6 +30,7 @@ interface ChatComposerProps {
 }
 
 export function ChatComposer({
+  routeChoice, onRouteChoice,
   inputRef,
   input,
   onInputChange,
@@ -101,6 +106,7 @@ export function ChatComposer({
               </Button>
             </div>
             </FileDropZone>
+            <TaskRoutingControls choice={routeChoice} onChange={onRouteChoice} disabled={isGenerating} />
             <p className="text-xs text-muted-foreground text-center mt-2">
               AI 助手可能会产生不准确的信息，请验证重要信息。
             </p>

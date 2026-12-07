@@ -10,6 +10,7 @@ import sqlite3
 import time
 import uuid
 from datetime import datetime
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -69,10 +70,11 @@ async def get_task_by_id(task_id: str, space_id: str = DEFAULT_SPACE) -> Optiona
         return task_to_dict(row) if row else None
 
 
-async def insert_task(task: Dict[str, Any], space_id: str = DEFAULT_SPACE) -> bool:
+async def insert_task(task: Dict[str, Any], space_id: str = DEFAULT_SPACE, *,
+                      transaction: aiosqlite.Connection | None = None) -> bool:
     """向某空间插入新任务"""
     try:
-        async with get_db() as conn:
+        async with (nullcontext(transaction) if transaction is not None else get_db()) as conn:
             now = int(datetime.now().timestamp())
             await conn.execute('''
                 INSERT INTO tasks
@@ -92,11 +94,13 @@ async def insert_task(task: Dict[str, Any], space_id: str = DEFAULT_SPACE) -> bo
                 1 if task.get('aiSuggested') else 0,
                 task.get('completedAt'),
                 task.get('createdAt', now),
-                now,
+                task.get('updatedAt', now),
                 space_id,
             ))
             return True
     except Exception as e:
+        if transaction is not None:
+            raise
         print(f"Insert task error: {e}")
         return False
 

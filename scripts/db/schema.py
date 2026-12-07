@@ -21,6 +21,7 @@ REQUIRED_TABLES = frozenset(
         "conversations",
         "chat_expert_templates",
         "chat_attachments",
+        "chat_task_routes",
         "chat_messages",
         "agent_sessions",
         "agent_messages",
@@ -56,6 +57,7 @@ REQUIRED_COLUMNS = {
     "conversations": {"space_id", "current_leaf_id", "metadata"},
     "chat_expert_templates": {"space_id", "config", "updated_at"},
     "chat_attachments": {"space_id", "conversation_id", "file_name", "page_count"},
+    "chat_task_routes": {"space_id", "conversation_id", "message_id", "task_id", "receipt"},
     "chat_messages": {"space_id", "parent_id"},
     "agent_runs": {"space_id", "team_id", "run_kind", "lease_owner"},
     "rag_sources": {
@@ -94,6 +96,9 @@ async def validate_schema(
         schema_version = int(version_row[0])
     required_tables = set(REQUIRED_TABLES)
     required_columns = dict(REQUIRED_COLUMNS)
+    if schema_version < 9:
+        required_tables.discard("chat_task_routes")
+        required_columns.pop("chat_task_routes")
     if schema_version < 8:
         required_tables.discard("chat_attachments")
         required_columns.pop("chat_attachments")

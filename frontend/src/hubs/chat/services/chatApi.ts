@@ -3,6 +3,7 @@ import { apiRequest, openEventStream } from '@/services/api'
 import { generateId } from '@/utils'
 import { Conversation, Message, ToolResult, RagSource, TokenUsage } from '../types'
 import { messageSkill } from '../utils/skillSelection'
+import type { TaskRoute } from './taskRouting'
 
 // 书签式小 JSON 接口统一 15s 超时：后端抖动时快速失败，由调用方决定降级，
 // 避免 sendMessage 这类关键链路被某个慢请求 hang 住整条流水线。
@@ -50,10 +51,15 @@ const streamChatCompletion = async (
     // 转换消息格式（过滤掉系统消息，后端会添加）
     const apiMessages = messages
       .filter((m) => m.role !== 'system')
-      .map((m) => ({
-        role: m.role,
-        content: m.content,
-      }))
+      .flatMap(m => {
+        const turn = { role: m.role, content: m.content }
+        const receipt = m.metadata?.taskRouting as TaskRoute | undefined
+        if (m.role !== 'user' || !receipt || receipt.kind === 'chat') return [turn]
+        const content = [receipt.message, receipt.taskTitle, receipt.projectName].filter(Boolean).join(' · ')
+        return [turn, { role: 'assistant' as const, content }]
+      })
+
+    const lastUser = [...messages].reverse().find(m => m.role === 'user')
 
     const response = await openEventStream('/api/chat/completions/stream', {
       method: 'POST',
@@ -63,10 +69,12 @@ const streamChatCompletion = async (
       body: JSON.stringify({
         messages: apiMessages,
         conversationId,
+        taskRouted: lastUser?.metadata?.taskRouting?.kind === 'chat' || undefined,
+        chatOnly: lastUser?.metadata?.taskRouting?.chatOnly === true || undefined,
         attachment_ids: [...new Set(messages.filter(message => message.role === 'user')
           .flatMap(message => (message.metadata?.attachments || []).map((attachment: { id: string }) => attachment.id)))],
         skill: (() => {
-          const selected = messageSkill([...messages].reverse().find(message => message.role === 'user'))
+          const selected = messageSkill(lastUser)
           return selected ? { name: selected.name } : undefined
         })(),
         rag_enabled: rag?.enabled ?? false,

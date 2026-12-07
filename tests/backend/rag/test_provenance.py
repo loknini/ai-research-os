@@ -215,7 +215,7 @@ def test_v3_upgrade_keeps_old_chunks_and_history(tmp_path, monkeypatch):
             after = await (await conn.execute("SELECT version, checksum FROM schema_migrations ORDER BY version")).fetchall()
             row = await (await conn.execute("SELECT content,provenance FROM rag_chunks WHERE id='old'")).fetchone()
         assert [tuple(r) for r in before] == [tuple(r) for r in after[:3]]
-        assert [r["version"] for r in after] == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert [r["version"] for r in after] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         assert row["content"] == "old evidence" and row["provenance"] is None
     try:
         asyncio.run(check())

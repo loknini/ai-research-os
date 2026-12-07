@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
+import { useLocation } from 'react-router-dom'
 import { Header, HeaderAction } from '@/components/layout/header'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
@@ -25,6 +26,7 @@ import TaskItem from './components/TaskItem'
 import TaskForm from './components/TaskForm'
 
 export default function TaskHub() {
+  const location = useLocation()
   // 状态
   const [tasks, setTasks] = useState<Task[]>([])
   const [projects, setProjects] = useState<SoftwareProject[]>([])
@@ -55,6 +57,12 @@ export default function TaskHub() {
   const [showVersionHistory, setShowVersionHistory] = useState(false)
   const [versionHistoryTaskId, setVersionHistoryTaskId] = useState<string | null>(null)
 
+  const editTask = useCallback((task: Task) => {
+    setEditingTask(task)
+    setFormData(task)
+    setShowAddForm(true)
+  }, [])
+
   // 加载任务和项目
   const loadData = useCallback(async () => {
     setIsLoading(true)
@@ -65,17 +73,27 @@ export default function TaskHub() {
       ])
       setTasks(buildTaskTree(tasksData))
       setProjects(projectsData)
+      return tasksData
     } catch (error) {
       console.error('Failed to load data:', error)
       toast({ title: '加载失败', description: '无法加载任务数据', variant: 'error' })
+      return null
     } finally {
       setIsLoading(false)
     }
   }, [])
 
   useEffect(() => {
-    loadData()
-  }, [loadData])
+    let active = true
+    const requestedTaskId = new URLSearchParams(location.search).get('task')
+    void loadData().then(items => {
+      if (!active || !requestedTaskId || !items) return
+      const task = items.find(item => item.id === requestedTaskId)
+      if (task) editTask(task)
+      else toast({ title: '当前空间找不到该任务', variant: 'error' })
+    })
+    return () => { active = false }
+  }, [loadData, location, editTask])
 
   // 派生数据：统计 + 过滤后的任务树
   const { stats, filteredTasks } = useTaskData({
@@ -342,11 +360,7 @@ export default function TaskHub() {
                         depth={0}
                         projects={projects}
                         onStatusChange={handleStatusChange}
-                        onEdit={(task) => {
-                          setEditingTask(task)
-                          setFormData(task)
-                          setShowAddForm(true)
-                        }}
+                        onEdit={editTask}
                         onDelete={(task) => setDeletingTask(task)}
                         onShowHistory={(taskId) => {
                           setVersionHistoryTaskId(taskId)

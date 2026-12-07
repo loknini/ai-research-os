@@ -51,6 +51,35 @@ async def submit_run(
     return run_id
 
 
+async def apply_chat_task_route(
+    space_id: str, conversation_id: str, message_id: str, decision: dict, *,
+    team_snapshot: Optional[Dict[str, Any]] = None, requirement: Optional[str] = None,
+    input_context: Optional[Dict[str, Any]] = None, resolve_clarification: bool = False,
+) -> dict:
+    """Commit the receipt first. Concurrent retries share the one persisted run."""
+    receipt = await db.database.record_chat_task_route(
+        space_id, conversation_id, message_id, decision, team_snapshot=team_snapshot,
+        requirement=requirement, input_context=input_context, resolve_clarification=resolve_clarification,
+    )
+    run_id = receipt.get("runId")
+    if run_id:
+        run = await db.database.claim_chat_task_run(space_id, run_id)
+        if run:
+            RUN_CANCEL[run_id] = threading.Event()
+            try:
+                _spawn(run_id, space_id, run["projectId"], run["requirement"],
+                       run["roles"] or None, run["teamSnapshot"], run["inputContext"])
+            except Exception as exc:
+                RUN_CANCEL.pop(run_id, None)
+                _RUN_THREADS.pop(run_id, None)
+                await db.database.finish_agent_run(
+                    run_id, space_id, "failed", {"type": "error", "message": str(exc)},
+                    error_message=str(exc),
+                )
+                raise
+    return receipt
+
+
 async def cancel_run(run_id: str, space_id: str) -> bool:
     cancelled = await db.database.cancel_agent_run(run_id, space_id)
     if cancelled:
@@ -360,4 +389,4 @@ async def _handle_approval(run_id: str, space_id: str,
         await asyncio.sleep(APPROVAL_POLL_INTERVAL)
 
 
-__all__ = ["submit_run", "cancel_run", "RUN_CANCEL"]
+__all__ = ["submit_run", "apply_chat_task_route", "cancel_run", "RUN_CANCEL"]

@@ -24,6 +24,7 @@ import {
 } from '../services/chatApi'
 import { chatGenerationManager } from '../services/chatGenerationManager'
 import { isChatSubmissionPending, useChatSubmission } from './useChatSubmission'
+import type { RouteChoice } from '../services/taskRouting'
 import { useFollowOutput } from './useFollowOutput'
 import { useChatAttachments } from './useChatAttachments'
 import type { GenPhase } from '../services/chatGenerationManager'
@@ -85,6 +86,8 @@ export function useChatController() {
   // 输入内容
   const [input, setInput] = useState('')
   const [selectedSkill, setSelectedSkill] = useState<ChatSkill | null>(null)
+  const [routeChoice, setRouteChoice] = useState<RouteChoice>({ mode: 'auto' })
+  useEffect(() => setRouteChoice({ mode: 'auto' }), [currentConversationId])
   const attachments = useChatAttachments(currentConversationId)
 
   // 是否正在生成回复
@@ -644,11 +647,13 @@ export function useChatController() {
     try {
       await submit(createNewConversation, {
         draft: { text: input, skill: selectedSkill, prepareAttachments: attachments.prepare },
+        choice: routeChoice,
         rag: currentConversationId && currentConversation?.id === currentConversationId
           ? { enabled: ragEnabled, sourceIds: ragSourceIds } : undefined,
         onSaved: updated => {
           applySavedMessages(updated)
           setInput('')
+          setRouteChoice({ mode: 'auto' })
           setSelectedSkill(null)
           attachments.clear()
         },
@@ -656,8 +661,19 @@ export function useChatController() {
     } catch (error) {
       showToast(error instanceof Error ? error.message : '发送失败', 'error')
     }
-  }, [input, selectedSkill, attachments, isGenerating, submit, createNewConversation, currentConversationId,
+  }, [input, selectedSkill, routeChoice, attachments, isGenerating, submit, createNewConversation, currentConversationId,
     currentConversation?.id, ragEnabled, ragSourceIds, applySavedMessages, showToast])
+
+  const resolveRoute = async (resumeId: string, choice: RouteChoice) => {
+    if (isGenerating) return
+    try {
+      await submit(createNewConversation, {
+        draft: { resumeId }, choice, rag: { enabled: ragEnabled, sourceIds: ragSourceIds }, onSaved: applySavedMessages,
+      })
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : '处理任务失败', 'error')
+    }
+  }
 
   const handleCancel = useCallback(() => {
     cancelSubmission()
@@ -797,7 +813,7 @@ export function useChatController() {
     streamingRagSources, streamingRagRetrieval, ragEnabled, ragSourceIds, setRagSourceIds, ragSourcesList,
     ragPickerOpen, setRagPickerOpen, scrollRef, inputRef, toggleRag,
     createNewConversation, deleteConversation, startEditTitle, saveTitle, summarizeConversationTitle, sendMessage,
-    handleCancel, startEditMessage, regenerate, editMessage, switchBranch,
+    handleCancel, startEditMessage, regenerate, editMessage, switchBranch, routeChoice, setRouteChoice, resolveRoute,
     handleKeyDown, copyMessage, branchTip, navigate
   }
 }

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import json
 import os
 import random
@@ -337,11 +338,12 @@ async def create_agent_run(run_id: str, space_id: str, project_id: Optional[str]
                            max_iterations: Optional[int] = None,
                            deadline_at: Optional[int] = None,
                            workspace_snapshot: Any = None, checkpoint: Any = None,
-                           authorization: Any = None) -> str:
+                           authorization: Any = None, *,
+                           transaction: aiosqlite.Connection | None = None) -> str:
     """创建一条后台 Agent 运行记录（按空间打标）并返回 run id。"""
     try:
         now = int(time.time() * 1000)
-        async with get_db() as conn:
+        async with (nullcontext(transaction) if transaction is not None else get_db()) as conn:
             await conn.execute('''
                 INSERT INTO agent_runs
                 (id, space_id, project_id, requirement, roles, status, created_at, started_at,
@@ -361,6 +363,8 @@ async def create_agent_run(run_id: str, space_id: str, project_id: Optional[str]
                 json.dumps(authorization, ensure_ascii=False) if authorization is not None else None))
         return run_id
     except Exception as e:
+        if transaction is not None:
+            raise
         print(f"Create agent run error: {e}")
         return ""
 
@@ -721,9 +725,10 @@ def _run_node_to_dict(row: aiosqlite.Row) -> Dict[str, Any]:
 
 
 async def create_agent_run_nodes(run_id: str, space_id: str,
-                                 nodes: List[Dict[str, Any]]) -> None:
+                                 nodes: List[Dict[str, Any]], *,
+                                 transaction: aiosqlite.Connection | None = None) -> None:
     now = int(time.time() * 1000)
-    async with get_db() as conn:
+    async with (nullcontext(transaction) if transaction is not None else get_db()) as conn:
         for node in nodes:
             await conn.execute('''
                 INSERT OR IGNORE INTO agent_run_nodes

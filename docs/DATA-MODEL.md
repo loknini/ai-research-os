@@ -13,12 +13,16 @@
 | 覆盖方式 | `DB_PATH`（优先） > `DATA_DIR`/ai_research_os.db > 默认 |
 | 驱动 | 业务仓储主要用 `aiosqlite`；备份的 SQLite Online Backup、同步配置读取和部分 RAG 只读查询使用 `sqlite3` |
 | 表数量 | 见 `_meta.json` 的 `tableList`。迁移账本、FTS 虚表和 SQLite 内部表单独管理 |
-| Schema 版本 | `schema_migrations` 为事实源，`PRAGMA user_version` 同步镜像；当前版本 `v8` |
+| Schema 版本 | `schema_migrations` 为事实源，`PRAGMA user_version` 同步镜像；当前版本 `v10` |
 | 空间迁移 | `SPACE_TABLES` 统一补列/建索引；`cron_run_history` DDL 原生含 `space_id` |
 | 时间戳 | 毫秒级 Unix 时间戳 `int(time.time() * 1000)`；例外：`obsidian_vaults` 的 DDL 默认值是秒级 |
 | 文件产物 | `DATA_DIR` 下的 `papers/<space_id>/pdfs/`、`memory/<space_id>.md` 以及首次写入时创建的全局 SwanLab 目录 `.swanlab/`（`config.json` 和 `cache.json`） |
 
 v8 新增 `chat_attachments`：`id/space_id/conversation_id/file_name/file_size/page_count/char_count/created_at`，外键随会话删除。PDF 与抽取缓存位于 `data/chat-attachments/<空间与会话的哈希>/<附件 UUID>.pdf/.json`；缓存保存片段正文、页码和 provenance，不写入全局 `rag_documents/rag_chunks`。用户消息 `metadata.attachments` 保存附件描述与 ID，追问只沿当前分支继承；附件引用使用 `attachmentId/conversationId` 打开原文。
+
+v9 新增 `chat_task_routes`。每条回执以空间、会话和用户消息 ID 为键，保存任务归属和派发运行 ID。创建任务、登记运行和写入回执使用同一事务。删除会话时回执随消息删除，任务和既有运行保留在各自的中心。
+
+v10 为已派发的聊天回执建立索引。跨任务总览可以按空间和运行 ID 查找任务，并显示任务与项目的当前名称。
 
 ### 连接管理
 

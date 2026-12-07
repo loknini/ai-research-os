@@ -3,6 +3,8 @@ import { generateId } from '@/utils'
 import { useAppStore } from '@/stores/appStore'
 import { addMessageAPI, fetchConversationDetail } from '../services/chatApi'
 import { chatGenerationManager } from '../services/chatGenerationManager'
+import { hasDedicatedChatContext, routeMessage } from '../services/taskRouting'
+import type { RouteChoice } from '../services/taskRouting'
 import type { ChatAttachment, ChatContentPart, ChatSkill, Conversation, Message } from '../types'
 
 type MessageDraft =
@@ -10,10 +12,12 @@ type MessageDraft =
       images: ChatContentPart[]; attachments: ChatAttachment[]
     }> }
   | { text: string; edit: Message }
+  | { resumeId: string }
 
 interface Submission {
   draft: MessageDraft
   rag?: { enabled: boolean; sourceIds: string[] }
+  choice?: RouteChoice
   onSaved: (updated: Conversation) => void
 }
 
@@ -24,7 +28,7 @@ export function isChatSubmissionPending(conversationId: string) {
   return pendingConversations.has(conversationId)
 }
 
-export async function submitChatMessage(conversation: Conversation, { draft, rag, onSaved }: Submission, signal: AbortSignal) {
+export async function submitChatMessage(conversation: Conversation, { draft, rag, choice, onSaved }: Submission, signal: AbortSignal) {
   const id = conversation.id
   signal.throwIfAborted()
   if (pendingConversations.has(id) || chatGenerationManager.isActive(id)) {
@@ -32,6 +36,14 @@ export async function submitChatMessage(conversation: Conversation, { draft, rag
   }
   pendingConversations.add(id)
   try {
+    if (choice?.mode === 'existing' && !choice.taskId) throw new Error('请选择要关联的任务')
+    const settings = rag ?? conversation.metadata?.rag
+    if ('resumeId' in draft) {
+      const leaf = conversation.messages[conversation.messages.length - 1]
+      if (leaf?.id !== draft.resumeId || leaf.role !== 'user') throw new Error('请在当前分支的最新提问上选择')
+      await routeAndReply(conversation, choice ?? leaf.metadata?.routingRequest ?? { mode: 'auto' }, settings, onSaved, signal)
+      return
+    }
     let history = conversation.messages
     let text = draft.text.trim()
     let images: ChatContentPart[]
@@ -43,7 +55,9 @@ export async function submitChatMessage(conversation: Conversation, { draft, rag
       const original = history[index]
       history = history.slice(0, index)
       parentId = original.parentId
-      metadata = original.metadata
+      metadata = { ...original.metadata }
+      delete metadata.taskRouting
+      delete metadata.routingRequest
       images = Array.isArray(original.content) ? original.content.filter(part => part.type === 'image_url') : []
     } else {
       const prepared = await draft.prepareAttachments(id)
@@ -58,17 +72,34 @@ export async function submitChatMessage(conversation: Conversation, { draft, rag
       id: generateId(), role: 'user', timestamp: Date.now(), parentId, metadata,
       content: images.length ? [...(text ? [{ type: 'text' as const, text }] : []), ...images] : text,
     }
-    if (!await addMessageAPI(id, message)) throw new Error('保存消息失败')
     const messages = [...history, message]
+    const requested = choice ?? { mode: 'auto' }
+    const dedicated = requested.mode === 'auto' && hasDedicatedChatContext(message, settings?.enabled)
+    if (!dedicated) message.metadata = { ...metadata, routingRequest: requested }
+    if (!await addMessageAPI(id, message)) throw new Error('保存消息失败')
     // A stop during the write can still leave a committed message. Show it once
     // and clear the submitted draft, but honour the stop before starting a reply.
-    onSaved({ ...conversation, messages, currentLeafId: message.id })
+    const updated = { ...conversation, messages, currentLeafId: message.id }
+    onSaved(updated)
     signal.throwIfAborted()
-    const settings = rag ?? conversation.metadata?.rag
-    void chatGenerationManager.start(messages, id, settings?.enabled ? settings : undefined)
+    if (dedicated) void chatGenerationManager.start(messages, id, settings?.enabled ? settings : undefined)
+    else await routeAndReply(updated, requested, settings, onSaved, signal)
   } finally {
     pendingConversations.delete(id)
   }
+}
+
+async function routeAndReply(
+  conversation: Conversation, choice: RouteChoice, rag: Submission['rag'],
+  onSaved: Submission['onSaved'], signal: AbortSignal,
+) {
+  const messages = conversation.messages
+  const user = messages[messages.length - 1]
+  const routing = await routeMessage(conversation.id, user.id, choice, signal)
+  signal.throwIfAborted()
+  const updated = [...messages.slice(0, -1), { ...user, metadata: { ...user.metadata, taskRouting: routing } }]
+  onSaved({ ...conversation, messages: updated })
+  if (routing.kind === 'chat') void chatGenerationManager.start(updated, conversation.id, rag?.enabled ? rag : undefined)
 }
 
 export function useChatSubmission(conversationId: string | null, conversation: Conversation | null) {

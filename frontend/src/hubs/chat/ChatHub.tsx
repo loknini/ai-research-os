@@ -19,7 +19,7 @@ export default function ChatHub() {
     streamingRagSources, ragEnabled, ragSourceIds, setRagSourceIds, ragSourcesList,
     ragPickerOpen, setRagPickerOpen, scrollRef, inputRef, toggleRag,
     createNewConversation, deleteConversation, startEditTitle, saveTitle, summarizeConversationTitle, sendMessage,
-    handleCancel, startEditMessage, regenerate, editMessage, switchBranch,
+    handleCancel, startEditMessage, regenerate, editMessage, switchBranch, routeChoice, setRouteChoice, resolveRoute,
     handleKeyDown, copyMessage, branchTip, navigate
   } = useChatController()
 
@@ -132,6 +132,7 @@ export default function ChatHub() {
         )}
 
         <ChatMessageList
+          onResolveRoute={resolveRoute}
           scrollRef={scrollRef}
           conversation={currentConversation}
           onSuggestedPrompt={(prompt) => {
@@ -158,6 +159,8 @@ export default function ChatHub() {
           generationElapsed={genElapsed}
         />
         <ChatComposer
+          routeChoice={routeChoice}
+          onRouteChoice={setRouteChoice}
           selectedSkill={selectedSkill}
           onSkillChange={setSelectedSkill}
           conversationId={currentConversationId}

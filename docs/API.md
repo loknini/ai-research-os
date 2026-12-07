@@ -73,6 +73,7 @@ X-Admin-Token: <ADMIN_TOKEN>
 |---|---|---|
 | POST | `/api/agent/runs` | 提交后台运行，**立即返回** `{runId, status:"running"}`，不阻塞 |
 | GET | `/api/agent/runs?projectId=&limit=50` | 运行列表（limit 1..200） |
+| GET | `/api/agent/activity?limit=50&offset=0` | 当前空间排队和执行中的运行，待工具审批的运行优先。返回全空间在途运行数 `activeCount`、其中待审批的运行数 `waitingCount`、分页标志 `hasMore` 和本页 `runs`（limit 1..100）。记录包含任务和项目名称（可空）、正在工作的节点、执行阶段、待批工具及最近事件摘要。 |
 | GET | `/api/agent/runs/{run_id}?after=0` | 轮询单个运行，返回 `{run, events[], pendingApprovals[], done}`；`after` 为事件游标 |
 | GET | `/api/agent/runs/{run_id}/stream` | **SSE** 实时事件流（DB 轮询 0.6s，跨 worker 安全） |
 | POST | `/api/agent/runs/{run_id}/cancel` | 取消运行（内存 Event + DB 状态双写） |
@@ -177,10 +178,15 @@ DAG 运行还会发送 `node_queued` / `node_start` / `node_complete` / `node_fa
 |---|---|---|
 | POST | `/api/chat/completions` | ReAct 流式对话 |
 | POST | `/api/chat/completions/stream` | 同上，别名，共用 handler |
+| POST | `/api/chat/task-routing` | 对已保存的用户消息识别意图并返回处理回执，按需创建任务或提交后台运行 |
 | POST | `/api/chat/conversations/{id}/attachments` | multipart `file` 上传 PDF；25 MB / 200 页，会话最多 20 份；返回 `attachment` 元数据，422 表示无法解析（含加密/扫描版） |
 | GET | `/api/chat/conversations/{id}/attachments/{attachment_id}/file` | 当前空间、会话内的 PDF 原文，供预览页码与坐标定位 |
 | DELETE | `/api/chat/conversations/{id}/attachments/{attachment_id}` | 移除未被消息引用的上传附件；已引用返回 409，随会话删除统一清理 |
 | GET | `/api/chat/commands` | 当前已启用且 Chat 可手动调用的技能；可选 `conversationId` 按会话专家工具子集过滤，同空间会话可读，其他空间或不存在的会话返回 404，无需管理员权限 |
+
+任务识别请求必须给出 `conversationId`、`messageId`。服务端在当前空间读取原文。`mode` 默认 `auto`，也支持 `chat`、`new`、`existing`。手动选择可传 `taskId`、`projectId` 和 `dispatch`；`dispatch: false` 只记录关联，`true` 为该任务提交后台运行。`teamId` 可指定当前空间中接受该输入的普通 DAG 团队。
+
+响应的 `routing.kind` 为 `chat`、`new`、`existing` 或 `clarify`。任务回执含 `taskId`，派发回执另含 `runId`、`teamName`。收到 `clarify` 可使用同一消息 ID 并提交候选任务或项目进行消歧。已落实的回执在重试和刷新后保持一致，位于用户消息的 `metadata.taskRouting`。普通对话随后调用流式接口并传 `taskRouted: true`，显式选择只聊天时另传 `chatOnly: true`。
 
 请求可包含 `skill: {"name":"web-search"}` 或 `skill: {"name":"arxiv-reader"}`，也接受原工具 ID `web_search`、`arxiv_reader`。后端从最新用户消息提取关键词、网页链接或 arXiv ID/链接。结构化选择和手动 `/skill` 都按同一工具 ID 检查会话权限，本轮跳过自动 RAG。空查询返回 400。用户消息的 `metadata.skill` 保存所选技能，用于编辑重答和重新生成。
 

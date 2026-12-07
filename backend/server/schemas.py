@@ -1,7 +1,7 @@
 """路由共享的 Pydantic 请求/响应模型。"""
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -14,6 +14,8 @@ class ChatRequest(BaseModel):
     """``POST /api/chat/completions`` 请求体。"""
 
     conversationId: Optional[str] = None
+    taskRouted: bool = False
+    chatOnly: bool = False
     messages: List[dict] = []
     message: Optional[str] = None
     system_prompt: Optional[str] = None
@@ -23,6 +25,16 @@ class ChatRequest(BaseModel):
     # 把相关片段注入系统提示并要求模型用 [n] 标注引用，同时回传 citations 事件。
     rag_enabled: bool = False
     rag_source_ids: Optional[List[str]] = None
+
+
+class ChatTaskRoutingRequest(BaseModel):
+    conversationId: str = Field(min_length=1, max_length=256)
+    messageId: str = Field(min_length=1, max_length=256)
+    mode: Literal["auto", "chat", "new", "existing"] = "auto"
+    taskId: Optional[str] = None
+    projectId: Optional[str] = None
+    dispatch: Optional[bool] = None
+    teamId: Optional[str] = None
 
 
 class AgentRunRequest(BaseModel):

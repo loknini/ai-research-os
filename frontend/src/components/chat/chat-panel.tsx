@@ -18,6 +18,8 @@ import { AttachmentDrafts, ChatFilePicker, FileDropZone, MessageAttachments } fr
 import { useSlashCommands } from '@/hubs/chat/hooks/useSlashCommands'
 import { SlashCommandMenu } from '@/hubs/chat/components/SlashCommandMenu'
 import { SkillTag } from '@/hubs/chat/components/SkillTag'
+import { TaskRoutingControls, TaskRoutingReceipt } from '@/hubs/chat/components/TaskRouting'
+import type { RouteChoice } from '@/hubs/chat/services/taskRouting'
 import { messageSkill } from '@/hubs/chat/utils/skillSelection'
 import type { ChatContextInfo, ChatSkill, Conversation, Message } from '@/hubs/chat/types'
 import {
@@ -50,6 +52,8 @@ export function ChatPanel() {
   const [isOpen, setIsOpen] = useState(false)
   const [input, setInput] = useState('')
   const [selectedSkill, setSelectedSkill] = useState<ChatSkill | null>(null)
+  const [routeChoice, setRouteChoice] = useState<RouteChoice>({ mode: 'auto' })
+  useEffect(() => setRouteChoice({ mode: 'auto' }), [conversationId])
   const [showPrompts, setShowPrompts] = useState(false)
   const [conversation, setConversation] = useState<Conversation | null>(null)
   const [streaming, setStreaming] = useState('')
@@ -172,16 +176,31 @@ export function ChatPanel() {
     try {
       await submit(createConversation, {
         draft: { text: input, skill: selectedSkill, prepareAttachments: attachments.prepare },
+        choice: routeChoice,
         onSaved: updated => {
           detailRequest.current++
           setConversation(updated)
           setInput('')
+          setRouteChoice({ mode: 'auto' })
           attachments.clear()
           setSelectedSkill(null)
         },
       })
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : '发送失败')
+    }
+  }
+
+  const resolveRoute = async (resumeId: string, choice: RouteChoice) => {
+    if (isGenerating) return
+    setError('')
+    try {
+      await submit(createConversation, { draft: { resumeId }, choice, onSaved: updated => {
+        detailRequest.current++
+        setConversation(updated)
+      } })
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : '处理任务失败')
     }
   }
 
@@ -220,7 +239,10 @@ export function ChatPanel() {
                 <img key={i} src={part.image_url?.url} alt="用户上传图片" className="mb-2 max-w-full rounded" />)}
               {message.role === 'assistant'
                 ? <Suspense fallback={contentText(message.content)}><CompactAssistantBody content={message.content} sources={message.metadata?.ragSources} reasoning={message.metadata?.reasoning} retrieval={message.metadata?.ragRetrieval} /></Suspense>
-                : contentText(message.content)}</div>
+                : contentText(message.content)}
+              <TaskRoutingReceipt message={message} leaf={conversation?.currentLeafId === message.id}
+                busy={isGenerating} onChoose={resolveRoute} onOpen={() => setIsOpen(false)} />
+            </div>
           </div>)}
           {(isGenerating || streaming) && <div className="flex gap-3"><div className="flex h-8 w-8 items-center justify-center rounded-lg bg-muted"><Bot className="h-4 w-4" /></div>
             <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl bg-muted px-4 py-2 text-sm">{stripAssistantLeadingBreaks(streaming) || <Loader2 className="h-4 w-4 animate-spin" />}</div></div>}
@@ -233,6 +255,7 @@ export function ChatPanel() {
       </div>}
       <div className="space-y-2 border-t p-4"><Button variant="ghost" size="sm" className="text-muted-foreground" onClick={() => setShowPrompts(value => !value)}>
         <Command className="mr-1 h-4 w-4" />提示词<ChevronDown className={cn('ml-1 h-3 w-3 transition-transform', showPrompts && 'rotate-180')} /></Button>
+        <TaskRoutingControls choice={routeChoice} onChange={setRouteChoice} disabled={isGenerating} />
         <FileDropZone disabled={isGenerating || attachments.processing} onFiles={attachments.add}>
         <AttachmentDrafts drafts={attachments.drafts} error={attachments.error} disabled={isGenerating || attachments.processing} onRemove={attachments.remove} />
         <div className="relative flex items-center gap-2"><SlashCommandMenu {...slash} />
@@ -243,7 +266,7 @@ export function ChatPanel() {
           {...slash.inputAttributes} onFocus={slash.onFocus} onBlur={slash.onBlur}
           onKeyDown={event => { if (slash.onKeyDown(event) || event.nativeEvent.isComposing || event.keyCode === 229) return
             if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void send() } }} placeholder={slash.placeholder ?? '输入消息，/ 查看命令'} /></div>
-          <Button size="icon" disabled={(!input.trim() && !attachments.drafts.length) || slash.needsArgument || isGenerating || attachments.processing || configured === false} onClick={() => void send()}>{isGenerating || attachments.processing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}</Button></div>
+          <Button size="icon" disabled={(!input.trim() && !attachments.drafts.length) || slash.needsArgument || isGenerating || attachments.processing} onClick={() => void send()}>{isGenerating || attachments.processing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}</Button></div>
         </FileDropZone>
       </div>
     </div>

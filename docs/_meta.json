@@ -1,6 +1,6 @@
 {
   "version": "0.5.0",
-  "tables": 40,
+  "tables": 41,
   "tableList": [
     "papers",
     "cron_jobs",
@@ -41,7 +41,8 @@
     "rag_faiss_state",
     "rag_faiss_changes",
     "chat_expert_templates",
-    "chat_attachments"
+    "chat_attachments",
+    "chat_task_routes"
   ],
   "spaceTables": 31,
   "routers": 22,
@@ -79,6 +80,8 @@
     "scripts/db/migrations/v0006_rag_faiss.py",
     "scripts/db/migrations/v0007_chat_experts.py",
     "scripts/db/migrations/v0008_chat_attachments.py",
+    "scripts/db/migrations/v0009_chat_task_routes.py",
+    "scripts/db/migrations/v0010_chat_task_route_runs.py",
     "scripts/db/core.py",
     "backend/server/routers/__init__.py",
     "frontend/src/App.tsx",

@@ -2,9 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { submitChatMessage } from './useChatSubmission'
 import { addMessageAPI } from '../services/chatApi'
 import { chatGenerationManager } from '../services/chatGenerationManager'
+import { routeMessage } from '../services/taskRouting'
 import type { ChatAttachment, ChatContentPart, Conversation, Message } from '../types'
 
 vi.mock('../services/chatApi', () => ({ addMessageAPI: vi.fn() }))
+vi.mock('../services/taskRouting', async importOriginal => ({
+  ...await importOriginal<typeof import('../services/taskRouting')>(), routeMessage: vi.fn(),
+}))
 vi.mock('../services/chatGenerationManager', () => ({
   chatGenerationManager: { isActive: vi.fn(), start: vi.fn() },
 }))
@@ -19,10 +23,56 @@ const draft = {
   text: '', skill: { name: 'arxiv_reader', title: '论文' },
   prepareAttachments: async () => ({ images: [image], attachments: [pdf] }),
 }
+const plain = { text: '帮我核验表 3', skill: null, prepareAttachments: async () => ({ images: [], attachments: [] }) }
+const withoutRag = { enabled: false, sourceIds: [] }
 
 afterEach(() => vi.resetAllMocks())
 
 describe('共享消息提交', () => {
+  it('只路由已写入的消息，任务回执不启动聊天工具', async () => {
+    vi.mocked(addMessageAPI).mockResolvedValue(true)
+    const routing = { kind: 'new' as const, message: '已派发', taskId: 'task', runId: 'run' }
+    vi.mocked(routeMessage).mockResolvedValue(routing)
+    const onSaved = vi.fn()
+    const signal = new AbortController().signal
+    await submitChatMessage(conversation, { draft: plain, rag: withoutRag, onSaved }, signal)
+    const message = vi.mocked(addMessageAPI).mock.calls[0][1]
+    expect(routeMessage).toHaveBeenCalledWith(conversation.id, message.id, { mode: 'auto' }, signal)
+    const updated = onSaved.mock.calls[onSaved.mock.calls.length - 1][0] as Conversation
+    expect(updated.messages[updated.messages.length - 1].metadata?.taskRouting).toEqual(routing)
+    expect(chatGenerationManager.start).not.toHaveBeenCalled()
+  })
+
+  it('选择歧义回执时复用同一消息；只聊继续正常回答', async () => {
+    const saved: Message = { role: 'user', id: 'saved', timestamp: 2, content: '继续实验',
+      metadata: { taskRouting: { kind: 'clarify', message: '选择任务' } } }
+    const thread = { ...conversation, messages: [...conversation.messages, saved], currentLeafId: saved.id }
+    const signal = new AbortController().signal
+    vi.mocked(routeMessage).mockResolvedValue({ kind: 'chat', message: '' })
+    await submitChatMessage(thread, { draft: { resumeId: 'saved' }, choice: { mode: 'chat' }, onSaved: vi.fn() }, signal)
+    expect(routeMessage).toHaveBeenCalledWith(conversation.id, 'saved', { mode: 'chat' }, signal)
+    expect(addMessageAPI).not.toHaveBeenCalled()
+    const history = vi.mocked(chatGenerationManager.start).mock.calls[0][0]
+    expect(history[history.length - 1].metadata?.taskRouting.kind).toBe('chat')
+    await expect(submitChatMessage(thread, { draft: { resumeId: 'old-branch' }, onSaved: vi.fn() }, signal)).rejects.toThrow('分支')
+    expect(routeMessage).toHaveBeenCalledTimes(1)
+  })
+
+  it('派发响应丢失时允许对相同消息重试，无静默降级或重复写入', async () => {
+    vi.mocked(addMessageAPI).mockResolvedValue(true)
+    vi.mocked(routeMessage).mockRejectedValueOnce(new Error('连接失败'))
+    const onSaved = vi.fn()
+    const signal = new AbortController().signal
+    const choice = { mode: 'new' as const, dispatch: true }
+    await expect(submitChatMessage(conversation, { draft: plain, choice, rag: withoutRag, onSaved }, signal)).rejects.toThrow('连接失败')
+    const saved = onSaved.mock.calls[0][0] as Conversation
+    vi.mocked(routeMessage).mockResolvedValue({ kind: 'new', message: '已创建', taskId: 'task' })
+    await submitChatMessage(saved, { draft: { resumeId: saved.currentLeafId! }, onSaved }, signal)
+    expect(vi.mocked(routeMessage).mock.calls[1]).toEqual(vi.mocked(routeMessage).mock.calls[0])
+    expect(addMessageAPI).toHaveBeenCalledTimes(1)
+    expect(chatGenerationManager.start).not.toHaveBeenCalled()
+  })
+
   it.each(['false', 'exception'])('保存失败（%s）时保留草稿，不启动生成，并允许重试', async failure => {
     const save = vi.mocked(addMessageAPI)
     if (failure === 'false') save.mockResolvedValueOnce(false)

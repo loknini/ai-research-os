@@ -249,6 +249,19 @@ async def create_run(req: AgentRunRequest, space_id: str = Depends(get_space_id)
     return {"success": True, "runId": run_id, "status": "running"}
 
 
+@router.get("/activity")
+async def get_activity(
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    space_id: str = Depends(get_space_id),
+):
+    try:
+        overview = await db.database.get_agent_activity(space_id, limit, offset)
+        return {"success": True, **overview}
+    except Exception as exc:
+        raise APIError(str(exc), code="GET_AGENT_ACTIVITY_FAILED")
+
+
 @router.get("/runs")
 async def list_runs(
     projectId: Optional[str] = None,

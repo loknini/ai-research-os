@@ -76,16 +76,42 @@ def _decode_chat_content(raw):
     return raw
 
 
+def _message_metadata(metadata: Any) -> dict:
+    result = dict(_coerce_json_field(metadata))
+    result.pop("taskRouting", None)
+    return result
+
+
 async def _row_to_message(m: aiosqlite.Row) -> Dict[str, Any]:
     """把 chat_messages 行转为前端可用的消息字典。"""
+    metadata = _message_metadata(m["metadata"])
+    if "routing_receipt" in m.keys() and m["routing_receipt"]:
+        metadata["taskRouting"] = json.loads(m["routing_receipt"])
     return {
         'id': m['id'],
         'role': m['role'],
         'content': _decode_chat_content(m['content']),
         'timestamp': m['timestamp'],
-        'metadata': json.loads(m['metadata']) if m['metadata'] else {},
+        'metadata': metadata,
         'parentId': m['parent_id'] if 'parent_id' in m.keys() else None,
     }
+
+
+async def _scoped_message(conn, space_id: str, conversation_id: str, message_id: str):
+    return await _fetchone(conn, """
+        SELECT m.*, r.receipt AS routing_receipt
+        FROM chat_messages m
+        JOIN conversations c ON c.id=m.conversation_id AND c.space_id=m.space_id
+        LEFT JOIN chat_task_routes r ON r.message_id=m.id
+            AND r.conversation_id=m.conversation_id AND r.space_id=m.space_id
+        WHERE m.space_id=? AND m.conversation_id=? AND m.id=?
+    """, (space_id, conversation_id, message_id))
+
+
+async def get_chat_routing_message(space_id: str, conversation_id: str, message_id: str):
+    async with get_db() as conn:
+        row = await _scoped_message(conn, space_id, conversation_id, message_id)
+        return await _row_to_message(row) if row else None
 
 
 async def get_message_path(conn: aiosqlite.Connection, conversation_id: str, leaf_id: Optional[str], space_id: str) -> List[Dict[str, Any]]:
@@ -101,11 +127,7 @@ async def get_message_path(conn: aiosqlite.Connection, conversation_id: str, lea
     cur_id: Optional[str] = leaf_id
     while cur_id and cur_id not in visited:
         visited.add(cur_id)
-        row = await _fetchone(
-            conn,
-            "SELECT * FROM chat_messages WHERE id = ? AND conversation_id = ? AND space_id = ?",
-            (cur_id, conversation_id, space_id),
-        )
+        row = await _scoped_message(conn, space_id, conversation_id, cur_id)
         if not row:
             break
         msg = await _row_to_message(row)
@@ -176,7 +198,7 @@ async def insert_conversation(conversation: Dict[str, Any], space_id: str = DEFA
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (
                     msg['id'], conversation['id'], prev_id, msg['role'], _encode_chat_content(msg['content']),
-                    msg['timestamp'], json.dumps(msg.get('metadata', {})), space_id))
+                    msg['timestamp'], json.dumps(_message_metadata(msg.get('metadata'))), space_id))
                 prev_id = msg['id']
             if leaf_id:
                 await conn.execute(
@@ -328,7 +350,7 @@ async def insert_chat_message(message: Dict[str, Any], space_id: str = DEFAULT_S
                 message['role'],
                 _encode_chat_content(message['content']),
                 message['timestamp'],
-                json.dumps(message.get('metadata', {})),
+                json.dumps(_message_metadata(message.get("metadata"))),
                 space_id,
             ))
             now = int(time.time() * 1000)
@@ -484,6 +506,7 @@ __all__ = [
     "_encode_chat_content",
     "_decode_chat_content",
     "_row_to_message",
+    "get_chat_routing_message",
     "get_message_path",
     "get_conversation_by_id",
     "insert_conversation",

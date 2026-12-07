@@ -11,6 +11,22 @@ describe('streamChatCompletion', () => {
   beforeEach(() => {
     vi.clearAllMocks()
   })
+  it('任务回执进入后续上下文，显式只聊天只对当前消息生效', async () => {
+    vi.mocked(openEventStream).mockImplementation(async () => new Response('data: [DONE]\n\n'))
+    const work = { id: 'work', role: 'user' as const, content: '比较两个模型', timestamp: 1,
+      metadata: { taskRouting: { kind: 'new', message: '已派发', taskTitle: '模型比较' } } }
+    const chat = { id: 'question', role: 'user' as const, content: '刚才建了什么任务？', timestamp: 2,
+      metadata: { taskRouting: { kind: 'chat', chatOnly: true } } }
+    await streamChatCompletion([work, chat], vi.fn())
+    const body = () => JSON.parse(vi.mocked(openEventStream).mock.lastCall![1]!.body as string)
+    expect(body()).toMatchObject({ taskRouted: true, chatOnly: true, messages: [
+      { role: 'user', content: work.content }, { role: 'assistant', content: '已派发 · 模型比较' },
+      { role: 'user', content: chat.content },
+    ] })
+    await streamChatCompletion([chat, { id: 'later', role: 'user', content: '下一问', timestamp: 3 }], vi.fn())
+    expect(body()).not.toHaveProperty('chatOnly')
+    expect(body()).not.toHaveProperty('taskRouted')
+  })
   it('carries only user attachments from the supplied branch, deduplicated, across follow-ups', async () => {
     vi.mocked(openEventStream).mockImplementation(async () => new Response('data: [DONE]\n\n'))
     const user = { id: 'u1', role: 'user' as const, content: 'Read PDF', timestamp: 1,

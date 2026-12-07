@@ -30,7 +30,7 @@ from .. import db, skills_bridge
 from ..core.errors import SSE_DONE, sse_error, sse_event
 from ..llm import LLMUnavailableError, llm_client
 from ..memory import memory_prompt
-from ..schemas import ChatRequest
+from ..schemas import ChatRequest, ChatTaskRoutingRequest
 from ..skills_bridge import get_skill_name, resolve_skill_tool_name
 from ..tool_calls import invalid_tool_arguments, parse_tool_arguments, tool_response_messages
 from ..rag import service as rag_service
@@ -45,6 +45,7 @@ from ..services.chat_experts import ExpertConfig, expert_prompt
 from ..services.chat_retrieval import contextual_query
 from ..services.chat_stream import threaded_stream
 from ..services import chat_attachments
+from ..services.chat_dispatch import route_saved_message
 from scripts.chat_agent_stream import (
     BASE_SYSTEM_PROMPT, CHAT_BOUNDARY_PROMPT, SYSTEM_PROMPT, execute_tool, get_chat_tools, is_skill_tool,
 )
@@ -285,6 +286,11 @@ async def chat_commands(
     return {"success": True, "commands": sorted(commands, key=lambda item: item["name"], reverse=True)}
 
 
+@router.post("/task-routing")
+async def task_routing(req: ChatTaskRoutingRequest, space_id: str = Depends(get_space_id)):
+    return {"success": True, "routing": await route_saved_message(req, space_id)}
+
+
 @router.post("/completions")
 @router.post("/completions/stream")
 async def chat_completions(req: ChatRequest, space_id: str = Depends(get_space_id)):
@@ -308,6 +314,9 @@ async def chat_completions(req: ChatRequest, space_id: str = Depends(get_space_i
         if isinstance(snapshot, dict) and isinstance(snapshot.get("config"), dict):
             expert = ExpertConfig.from_snapshot(snapshot["config"])
     tools, default_tool_names = _scoped_chat_tools(expert)
+    if req.taskRouted or req.chatOnly:
+        excluded = {"create_task", "create_note", "create_project"} if req.chatOnly else {"create_task"}
+        tools = [tool for tool in tools if tool["function"]["name"] not in excluded]
     available_tool_names = {tool["function"]["name"] for tool in tools}
     if req.skill is not None and not _last_user_message(req).strip():
         return JSONResponse(status_code=400, content={"success": False, "message": "请填写技能查询内容"})
