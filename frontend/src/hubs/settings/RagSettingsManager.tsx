@@ -76,7 +76,7 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
 
 /**
  * RAG 文档检索的设置面板：负责「索引源」的录入、索引、重建、删除与文档浏览。
- * 本面板提供独立检索测试；带回答的检索接入 Chat Hub 的「知识增强」开关。
+ * 本面板提供独立检索测试；聊天根据提问按需使用已索引的来源。
  */
 export default function RagSettingsManager() {
   // ---- 能力 & 列表 ----
@@ -297,7 +297,7 @@ export default function RagSettingsManager() {
             <div>
               <CardTitle>索引源</CardTitle>
               <CardDescription>
-                填写一个或多个目标路径（文件或目录，每行一个），系统将自动抓取并切片索引；配置好后在 Chat 中开启「知识增强」即可基于这些文档问答。
+                每行填写一个文件或目录路径。完成索引后，可直接在聊天中提问，例如「我的项目文档里怎么描述这个实验？」
               </CardDescription>
             </div>
           </div>
@@ -540,7 +540,7 @@ export default function RagSettingsManager() {
 
       <p className="text-xs text-muted-foreground flex items-center gap-1">
         <CheckCircle2 className="w-3.5 h-3.5" />
-        问答检索请在 Chat Hub 中开启「知识增强」，引用片段显示在消息下方，检索详情可按需点击查看。
+        在聊天中提问即可按需检索。回答下方可查看引用片段和检索详情。
       </p>
     </div>
   )

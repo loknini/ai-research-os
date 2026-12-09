@@ -8,6 +8,7 @@ import {
 import '@xyflow/react/dist/style.css'
 import { Bot, Copy, Download, Eye, Network, Pencil, Play, Plus, RefreshCw, Save, Trash2, Upload, Users } from 'lucide-react'
 import { Header } from '@/components/layout/header'
+import type { ToolCapability } from '@/types'
 import { AgentWorkflow } from '@/components/agent/agent-workflow'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -59,13 +60,6 @@ interface AgentTeam {
 interface RoleTemplate extends Omit<TeamNodeSpec, 'position'> {
   id: string
   builtin?: boolean
-}
-
-interface ToolCapability {
-  name: string
-  description: string
-  source: string
-  policy: 'safe' | 'sensitive' | 'dangerous'
 }
 
 const emptyTeam = (): AgentTeam => ({
@@ -331,7 +325,7 @@ function TeamEditor({
                     onChange={() => updateNode({ allowedTools: selectedNode.allowedTools.includes(tool.name)
                       ? selectedNode.allowedTools.filter(name => name !== tool.name)
                       : [...selectedNode.allowedTools, tool.name] })} />
-                  <span>{tool.name} <Badge variant="outline" className="ml-1 text-[10px]">{tool.policy}</Badge></span>
+                  <span title={tool.name}>{tool.displayName} <Badge variant="outline" className="ml-1 text-[10px]">{tool.policy}</Badge></span>
                 </label>
               ))}
             </div>
@@ -440,7 +434,7 @@ function RoleTemplateEditor({
                   onChange={() => setRole({ ...role, allowedTools: role.allowedTools.includes(tool.name)
                     ? role.allowedTools.filter(name => name !== tool.name)
                     : [...role.allowedTools, tool.name] })} />
-                <span>{tool.name} <Badge variant="outline" className="ml-1 text-[10px]">{tool.policy}</Badge>
+                <span title={tool.name}>{tool.displayName} <Badge variant="outline" className="ml-1 text-[10px]">{tool.policy}</Badge>
                   <span className="ml-1 text-muted-foreground">{tool.description}</span></span>
               </label>
             ))}

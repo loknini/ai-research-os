@@ -24,15 +24,71 @@ _FOLLOWUP = re.compile(
     r"|\b(?:it|its|these|those|that|each step|continue|more detail|why|how about)\b", re.I)
 _NEW_TOPIC = re.compile(r"换个话题|另一个问题|不讨论|\b(?:new topic|unrelated question)\b", re.I)
 
+_DOCUMENT_REQUEST = re.compile(
+    r"知识库|资料库|文档库|索引(?:文档|资料)|"
+    r"(?:我(?:们)?(?:的)?|当前|本地|之前|已有|已保存的|项目(?:里|中|的))\s*(?:资料|材料|实验|报告|记录|文档|数据集)|"
+    r"(?:参考|查阅|检索|搜索|根据|结合|查一下|翻一下)\s*(?:相关|已有|现有|之前的|项目的?)?(?:资料|材料|文档|项目记录)|"
+    r"(?:文档|材料|报告|实验记录)(?:里|中)|(?:这些|这份|所选|选中的)(?:文档|资料|来源)|"
+    r"\b(?:knowledge base|(?:my|our|indexed|workspace|project) (?:documents?|reports?|experiments?|files?|records?))\b", re.I)
 
-async def contextual_query(messages: list[dict], question: str) -> dict:
+_PROJECT_DOCUMENTS_ONLY = re.compile(
+    r"(?:只|仅)(?:允许)?(?:查找?|检索|参考|使用|看|用|根据)\s*(?:这个|当前|本|该)项目(?:中|里)?(?:的)?(?:资料|材料|文档|报告|文件)")
+
+
+def project_documents_only(question: str) -> bool:
+    return bool(_PROJECT_DOCUMENTS_ONLY.search(question))
+
+
+def indexed_scope(enabled: bool, source_ids: list[str] | None, saved) -> tuple[bool, list[str] | None]:
+    """A stale tab may narrow the persisted selection, but cannot widen it."""
+    if not isinstance(saved, dict):
+        return enabled, source_ids
+    allowed = saved.get("sourceIds")
+    if isinstance(allowed, list):
+        source_ids = allowed if source_ids is None else [item for item in source_ids if item in allowed]
+    return enabled and saved.get("enabled") is not False, source_ids
+
+
+def turn_attachment_ids(branch_ids: list[str], current_ids: list[str] | None, question: str) -> list[str]:
+    if re.search(r"(?:不(?:要|用|必)|别|禁止|无需)(?:再)?(?:使用|用|看|读|参考|分析)?(?:我|刚|上传|的|这些|本轮|当前|\s)*(?:附件|PDF)", question, re.I):
+        return []
+    if current_ids is None:
+        return branch_ids  # Earlier clients already select attachments for the turn.
+    if current_ids:
+        return current_ids
+    if _NEW_TOPIC.search(question):
+        return []
+    if re.search(r"附件|上传的|PDF|文中|作者|这篇|上篇|该文|\b(?:attachments?|uploaded|further)\b", question, re.I):
+        return branch_ids
+    if needs_indexed_documents([], question, None):
+        return []
+    return branch_ids if _FOLLOWUP.search(question) else []
+
+
+def needs_indexed_documents(messages: list[dict], question: str, source_ids: list[str] | None) -> bool:
+    if source_ids == [] or not question.strip():
+        return False
+    if _DOCUMENT_REQUEST.search(question) or project_documents_only(question):
+        return True
+    if _NEW_TOPIC.search(question) or not _FOLLOWUP.search(question):
+        return False
+    # A short follow-up can continue the last grounded exchange.
+    history = [m for m in messages if m.get("role") in {"user", "assistant"}]
+    if history and history[-1]["role"] == "user":
+        history.pop()
+    return any(_DOCUMENT_REQUEST.search(text_content(m.get("content"))) for m in history[-2:])
+
+
+async def contextual_query(messages: list[dict], question: str, *, current_message: str | None = None) -> dict:
     result = {"searchQuery": question, "queryStrategy": "original", "queryRewriteMs": 0.0}
     # 自足的问题不额外调用模型；空历史和切换主题也使用原问题。
     if not question.strip() or _NEW_TOPIC.search(question) or not _FOLLOWUP.search(question):
         return result
     history = [dict(role=m["role"], content=text_content(m.get("content")))
                for m in messages if m.get("role") in {"user", "assistant"}]
-    if history and history[-1]["role"] == "user" and history[-1]["content"] == question:
+    # A /skill selector is part of the saved message but not the retrieval query.
+    current_message = question if current_message is None else current_message
+    if history and history[-1]["role"] == "user" and history[-1]["content"] == current_message:
         history.pop()
     history = [m for m in history if m["content"].strip()][-4:]
     if not any(m["role"] == "user" for m in history):

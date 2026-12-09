@@ -1,7 +1,8 @@
-import type { Dispatch, SetStateAction } from 'react'
-import { BookOpen, ChevronDown, ChevronLeft, PanelLeft, Plus } from 'lucide-react'
+import { ChevronLeft, PanelLeft, Plus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ContextRing } from './ContextRing'
+import { DocumentSources } from './DocumentSources'
+import type { DocumentScope } from '../services/documentScope'
 import { ExpertSettings } from './ExpertSettings'
 import { cn } from '@/utils'
 import type { ChatContextInfo, ExpertSnapshot } from '../types'
@@ -10,12 +11,6 @@ interface BranchTip {
   index: number
   count: number
   role: string
-}
-
-interface RagIndexSource {
-  id: string
-  name: string
-  kind?: string
 }
 
 interface ChatHeaderProps {
@@ -34,13 +29,8 @@ interface ChatHeaderProps {
   contextInfo: ChatContextInfo | null
   contextExpanded: boolean
   onToggleContext: () => void
-  ragEnabled: boolean
-  onToggleRag: () => void
-  ragPickerOpen: boolean
-  onToggleRagPicker: () => void
-  ragSources: RagIndexSource[]
-  selectedSourceIds: string[]
-  onSelectedSourceIdsChange: Dispatch<SetStateAction<string[]>>
+  scope: DocumentScope
+  onSaveScope: (value: DocumentScope) => Promise<void>
 }
 
 export function ChatHeader({
@@ -59,13 +49,7 @@ export function ChatHeader({
   contextInfo,
   contextExpanded,
   onToggleContext,
-  ragEnabled,
-  onToggleRag,
-  ragPickerOpen,
-  onToggleRagPicker,
-  ragSources,
-  selectedSourceIds,
-  onSelectedSourceIdsChange,
+  scope, onSaveScope,
 }: ChatHeaderProps) {
   return (
     <>
@@ -128,81 +112,7 @@ export function ChatHeader({
                   onToggle={onToggleContext}
                 />
               )}
-              {/* 知识增强开关 + 来源筛选 */}
-              <div className="flex items-center gap-1.5">
-                <Button
-                  variant={ragEnabled ? 'default' : 'ghost'}
-                  size="sm"
-                  onClick={onToggleRag}
-                  title="启用知识增强（RAG）：基于已索引文档回答并标注引用出处"
-                >
-                  <BookOpen className="w-4 h-4 mr-1" />
-                  {ragEnabled ? '知识增强·开' : '知识增强'}
-                </Button>
-                {ragEnabled && (
-                  <div className="relative" id="rag-source-picker-anchor">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={onToggleRagPicker}
-                      title="选择要检索的文档源（默认全部）"
-                    >
-                      来源 {selectedSourceIds.length === ragSources.length && ragSources.length > 0 ? '全部' : `${selectedSourceIds.length}/${ragSources.length || 0}`}
-                      <ChevronDown className="w-3.5 h-3.5 ml-1" />
-                    </Button>
-                    {ragPickerOpen && (
-                      <div
-                        id="rag-source-picker"
-                        className="absolute right-0 top-full mt-1 z-30 w-64 rounded-lg border border-border/60 bg-popover text-popover-foreground shadow-lg p-2 max-h-72 overflow-auto"
-                      >
-                        {ragSources.length === 0 ? (
-                          <p className="text-xs text-muted-foreground px-1 py-2">
-                            暂无已索引文档
-                          </p>
-                        ) : (
-                          <>
-                            <label className="flex items-center gap-2 px-1.5 py-1.5 rounded hover:bg-accent cursor-pointer text-sm font-medium border-b border-border/40 mb-1">
-                              <input
-                                type="checkbox"
-                                checked={selectedSourceIds.length === ragSources.length && ragSources.length > 0}
-                                ref={(el) => {
-                                  if (el) el.indeterminate = selectedSourceIds.length > 0 && selectedSourceIds.length < ragSources.length
-                                }}
-                                onChange={() => {
-                                  if (selectedSourceIds.length === ragSources.length) onSelectedSourceIdsChange([])
-                                  else onSelectedSourceIdsChange(ragSources.map((s) => s.id))
-                                }}
-                              />
-                              <span>全部来源 {selectedSourceIds.length === ragSources.length ? '(已选全部)' : ` (已选 ${selectedSourceIds.length}/${ragSources.length})`}</span>
-                            </label>
-                            {ragSources.map((s) => {
-                              const checked = selectedSourceIds.includes(s.id)
-                              return (
-                                <label
-                                  key={s.id}
-                                  className="flex items-center gap-2 px-1.5 py-1.5 rounded hover:bg-accent cursor-pointer text-sm"
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={checked}
-                                    onChange={() => {
-                                      onSelectedSourceIdsChange((prev) => (checked ? prev.filter((id) => id !== s.id) : [...prev, s.id]))
-                                    }}
-                                  />
-                                  <span className="truncate">{s.name}</span>
-                                  <span className="ml-auto text-[10px] text-muted-foreground shrink-0">
-                                    {s.kind === 'paper' ? '论文库' : s.kind === 'web' ? '网页' : '本地'}
-                                  </span>
-                                </label>
-                              )
-                            })}
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
+              <DocumentSources key={conversationId} scope={scope} onSave={onSaveScope} disabled={isGenerating} />
             </div>
           )}
         </div>

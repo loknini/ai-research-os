@@ -17,11 +17,35 @@ afterEach(() => {
 })
 
 describe('retrieval snapshot persistence', () => {
+  it('saves workspace references on the answer in the generating branch', async () => {
+    const references = { papers: [{ id: 'p2', title: 'Second' }, { id: 'p1', title: 'First' }],
+      notes: [{ id: 'n1', title: 'Note', excerpt: 'evidence' }] }
+    vi.mocked(streamChatCompletion).mockImplementation(async (...args) => {
+      args[1]('当前空间有两篇论文。')
+      args[13]?.(references)
+    })
+    await chatGenerationManager.start([
+      { id: 'q1', role: 'user', content: '旧问题', timestamp: 1 },
+      { id: 'a1', role: 'assistant', content: '旧回答', timestamp: 2 },
+      { id: 'q2', role: 'user', content: '列出论文', timestamp: 3, parentId: 'a1' },
+    ], 'retrieval-test')
+    expect(addMessageAPI).toHaveBeenCalledWith('retrieval-test', expect.objectContaining({
+      parentId: 'q2', metadata: { workspaceRefs: references },
+    }))
+    expect(summarizeConversationTitleAPI).toHaveBeenCalledWith('retrieval-test', false, '')
+  })
+
+  it('skips automatic naming after a successful reply in a renamed conversation', async () => {
+    vi.mocked(streamChatCompletion).mockImplementation(async (_messages, chunk) => { chunk('回答') })
+    await chatGenerationManager.start([{ id: 'q', role: 'user', content: '问题', timestamp: 1 }],
+      'retrieval-test', undefined, '研究笔记')
+    expect(summarizeConversationTitleAPI).not.toHaveBeenCalled()
+  })
   it.each([
     { content: '/skill web_search {"query":"PCA"}', phase: 'working' },
     { content: [{ type: 'text', text: '/skill arxiv_reader {"query":"PCA"}' }], phase: 'working' },
     { content: 'PCA 论文', metadata: { skill: { name: 'arxiv_reader', title: 'arXiv 论文检索' } }, phase: 'working' },
-    { content: '解释 PCA 的计算步骤', phase: 'retrieving' },
+    { content: '解释 PCA 的计算步骤', phase: 'writing' },
   ] as { content: Message['content']; metadata?: Message['metadata']; phase: string }[])(
     'starts in $phase for $content with knowledge enhancement enabled', async ({ content, metadata, phase }) => {
       vi.stubGlobal('window', new EventTarget())
@@ -82,14 +106,14 @@ describe('retrieval snapshot persistence', () => {
     expect(saved.content).toBe('answer without citations')
     expect(saved.metadata?.ragRetrieval).toEqual(retrieval)
     expect(saved.metadata?.ragSources).toBeUndefined()
-    expect(summarizeConversationTitleAPI).toHaveBeenCalledWith('retrieval-test')
+    expect(summarizeConversationTitleAPI).toHaveBeenCalledWith('retrieval-test', false, '')
     // 标题模型还没返回，回答已经保存且进入完成状态。
     expect(chatGenerationManager.getActive('retrieval-test')?.status).toBe('completed')
     expect(titleUpdated).not.toHaveBeenCalled()
     finishTitle('资料主题')
     await vi.waitFor(() => expect(titleUpdated).toHaveBeenCalledTimes(1))
     expect((titleUpdated.mock.calls[0][0] as CustomEvent).detail).toEqual({
-      conversationId: 'retrieval-test', title: '资料主题',
+      spaceKey: '', conversationId: 'retrieval-test', title: '资料主题',
     })
     window.removeEventListener('chat-title-updated', titleUpdated)
   })

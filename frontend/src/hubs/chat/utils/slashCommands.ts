@@ -2,7 +2,7 @@ import type { ChatCommand } from '../services/commandApi'
 
 export function slashQuery(input: string): string | null {
   if (/[\r\n]/.test(input)) return null
-  const match = /^\/(?:skill(?:\s+([\p{L}\p{N}_-]*))?|([\p{L}\p{N}_-]*))$/u.exec(input)
+  const match = /^\/(?:skill(?:\s+([\p{L}\p{N}_:-]*))?|([\p{L}\p{N}_-]*))$/u.exec(input)
   return match ? (match[1] ?? match[2] ?? '').toLowerCase() : null
 }
 

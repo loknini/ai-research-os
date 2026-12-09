@@ -13,7 +13,7 @@
 | 覆盖方式 | `DB_PATH`（优先） > `DATA_DIR`/ai_research_os.db > 默认 |
 | 驱动 | 业务仓储主要用 `aiosqlite`；备份的 SQLite Online Backup、同步配置读取和部分 RAG 只读查询使用 `sqlite3` |
 | 表数量 | 见 `_meta.json` 的 `tableList`。迁移账本、FTS 虚表和 SQLite 内部表单独管理 |
-| Schema 版本 | `schema_migrations` 为事实源，`PRAGMA user_version` 同步镜像；当前版本 `v10` |
+| Schema 版本 | `schema_migrations` 为事实源，`PRAGMA user_version` 同步镜像，当前版本 `v13` |
 | 空间迁移 | `SPACE_TABLES` 统一补列/建索引；`cron_run_history` DDL 原生含 `space_id` |
 | 时间戳 | 毫秒级 Unix 时间戳 `int(time.time() * 1000)`；例外：`obsidian_vaults` 的 DDL 默认值是秒级 |
 | 文件产物 | `DATA_DIR` 下的 `papers/<space_id>/pdfs/`、`memory/<space_id>.md` 以及首次写入时创建的全局 SwanLab 目录 `.swanlab/`（`config.json` 和 `cache.json`） |
@@ -23,6 +23,12 @@ v8 新增 `chat_attachments`：`id/space_id/conversation_id/file_name/file_size/
 v9 新增 `chat_task_routes`。每条回执以空间、会话和用户消息 ID 为键，保存任务归属和派发运行 ID。创建任务、登记运行和写入回执使用同一事务。删除会话时回执随消息删除，任务和既有运行保留在各自的中心。
 
 v10 为已派发的聊天回执建立索引。跨任务总览可以按空间和运行 ID 查找任务，并显示任务与项目的当前名称。
+
+v11 增加空间内的个人技能和版本记录。同一技能的名称、描述、指令和启用状态按版本保存，编辑和恢复操作用客户端读到的当前版本号检查并发写入。恢复旧版会新增一条版本记录。整库备份包含这些记录。
+
+v12 增加 `personal_skill_change_receipts`。每条已保存的聊天用户消息或团队运行节点可在本空间记录一次技能处理结果。回执使用原技能 ID 和不可变版本号，与变更一同提交。重新生成时即使技能此后改名，仍能打开当时的版本。
+
+v13 增加 `agent_run_note_deliveries`。用户明确要求将成果记为笔记时，运行与待交付记录在同一事务中创建。后台扫描本空间内同时满足“运行已完成”和“交付待处理”的记录，服务重启后继续写入。运行失败或取消时清除待交付记录。
 
 ### 连接管理
 
@@ -184,6 +190,8 @@ CREATE INDEX IF NOT EXISTS idx_<table>_space ON <table>(space_id);
 **`agent_role_templates`** — 当前空间的用户角色模板。拖入团队时复制节点快照，不形成共享引用。
 
 **`agent_run_nodes`** — `(run_id,node_id)` 复合主键；保存节点状态、文本/结构化输出、错误及排队/起止时间。
+
+**`agent_run_note_deliveries`** 的主键为 `(space_id,run_id)`。`status` 取 `pending`、`saved` 或 `failed`。`note_id` 和 `error` 分别记录已保存的笔记与最近一次保存失败的原因。笔记和成功回执在同一事务中提交，手动重试只重做交付。删除笔记后保留回执及笔记 ID，查询时通过空间内的笔记记录判定链接是否可用。保存旧版本已完成的团队运行也使用同一张表。
 
 **`agent_run_events`**（事件流）— `id INTEGER AUTOINCREMENT`（**SSE 游标**） / `run_id` / `space_id NOT NULL` / `type` / `data`(JSON，与 SSE 帧同构) / `created_at`
 

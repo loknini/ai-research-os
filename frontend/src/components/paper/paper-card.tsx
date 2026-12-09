@@ -1,6 +1,7 @@
 import { memo, useState, useCallback } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { PaperAbstract } from './paper-abstract'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -181,7 +182,7 @@ export const PaperCard = memo(function PaperCard({
 
         {/* 原始摘要区域 */}
         <div className="text-sm text-muted-foreground mb-4">
-          <p className="whitespace-pre-wrap">{displayAbstract}</p>
+          <PaperAbstract text={displayAbstract} />
           {shouldTruncate && (
             <button
               onClick={onToggleExpand}

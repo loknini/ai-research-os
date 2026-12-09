@@ -14,6 +14,7 @@ class ChatRequest(BaseModel):
     """``POST /api/chat/completions`` 请求体。"""
 
     conversationId: Optional[str] = None
+    userMessageId: Optional[str] = Field(default=None, min_length=1, max_length=256)
     taskRouted: bool = False
     chatOnly: bool = False
     messages: List[dict] = []
@@ -21,9 +22,11 @@ class ChatRequest(BaseModel):
     system_prompt: Optional[str] = None
     skill: Optional[ChatSkillSelection] = None
     attachment_ids: List[str] = Field(default_factory=list, max_length=20)
+    current_attachment_ids: Optional[List[str]] = Field(default=None, max_length=20)
     # RAG 文档检索接地：开启后后端会先用用户最新提问检索已索引文档，
     # 把相关片段注入系统提示并要求模型用 [n] 标注引用，同时回传 citations 事件。
     rag_enabled: bool = False
+    rag_auto: bool = False  # 新界面按问题选用索引；兼容旧客户端的显式检索。
     rag_source_ids: Optional[List[str]] = None
 
 
@@ -35,6 +38,7 @@ class ChatTaskRoutingRequest(BaseModel):
     projectId: Optional[str] = None
     dispatch: Optional[bool] = None
     teamId: Optional[str] = None
+    paperId: Optional[str] = Field(default=None, min_length=1, max_length=2048)
 
 
 class AgentRunRequest(BaseModel):

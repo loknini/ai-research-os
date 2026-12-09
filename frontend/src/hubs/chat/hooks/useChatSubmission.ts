@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { documentScope, type DocumentScope } from '../services/documentScope'
 import { generateId } from '@/utils'
 import { useAppStore } from '@/stores/appStore'
 import { addMessageAPI, fetchConversationDetail } from '../services/chatApi'
 import { chatGenerationManager } from '../services/chatGenerationManager'
+import { ensureConversationTitle, titleSnapshot } from '../services/conversationTitles'
 import { hasDedicatedChatContext, routeMessage } from '../services/taskRouting'
 import type { RouteChoice } from '../services/taskRouting'
 import type { ChatAttachment, ChatContentPart, ChatSkill, Conversation, Message } from '../types'
@@ -16,7 +18,7 @@ type MessageDraft =
 
 interface Submission {
   draft: MessageDraft
-  rag?: { enabled: boolean; sourceIds: string[] }
+  rag?: DocumentScope
   choice?: RouteChoice
   onSaved: (updated: Conversation) => void
 }
@@ -37,7 +39,7 @@ export async function submitChatMessage(conversation: Conversation, { draft, rag
   pendingConversations.add(id)
   try {
     if (choice?.mode === 'existing' && !choice.taskId) throw new Error('请选择要关联的任务')
-    const settings = rag ?? conversation.metadata?.rag
+    const settings = rag ?? documentScope(conversation.metadata?.rag)
     if ('resumeId' in draft) {
       const leaf = conversation.messages[conversation.messages.length - 1]
       if (leaf?.id !== draft.resumeId || leaf.role !== 'user') throw new Error('请在当前分支的最新提问上选择')
@@ -74,7 +76,7 @@ export async function submitChatMessage(conversation: Conversation, { draft, rag
     }
     const messages = [...history, message]
     const requested = choice ?? { mode: 'auto' }
-    const dedicated = requested.mode === 'auto' && hasDedicatedChatContext(message, settings?.enabled)
+    const dedicated = requested.mode === 'auto' && hasDedicatedChatContext(message)
     if (!dedicated) message.metadata = { ...metadata, routingRequest: requested }
     if (!await addMessageAPI(id, message)) throw new Error('保存消息失败')
     // A stop during the write can still leave a committed message. Show it once
@@ -82,7 +84,7 @@ export async function submitChatMessage(conversation: Conversation, { draft, rag
     const updated = { ...conversation, messages, currentLeafId: message.id }
     onSaved(updated)
     signal.throwIfAborted()
-    if (dedicated) void chatGenerationManager.start(messages, id, settings?.enabled ? settings : undefined)
+    if (dedicated) void chatGenerationManager.start(messages, id, settings?.enabled ? settings : undefined, conversation.title)
     else await routeAndReply(updated, requested, settings, onSaved, signal)
   } finally {
     pendingConversations.delete(id)
@@ -95,11 +97,15 @@ async function routeAndReply(
 ) {
   const messages = conversation.messages
   const user = messages[messages.length - 1]
+  const naming = titleSnapshot()
   const routing = await routeMessage(conversation.id, user.id, choice, signal)
   signal.throwIfAborted()
   const updated = [...messages.slice(0, -1), { ...user, metadata: { ...user.metadata, taskRouting: routing } }]
   onSaved({ ...conversation, messages: updated })
-  if (routing.kind === 'chat') void chatGenerationManager.start(updated, conversation.id, rag?.enabled ? rag : undefined)
+  if (routing.kind === 'chat') void chatGenerationManager.start(updated, conversation.id, rag?.enabled ? rag : undefined, conversation.title)
+  else if ((routing.kind === 'new' || routing.kind === 'existing') && routing.taskId) {
+    void ensureConversationTitle(conversation, user.id, naming)
+  }
 }
 
 export function useChatSubmission(conversationId: string | null, conversation: Conversation | null) {

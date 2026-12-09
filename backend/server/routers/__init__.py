@@ -10,6 +10,7 @@ from ..core.health import router as health_router
 from .notes import router as notes_router
 from .obsidian import router as obsidian_router
 from .papers import router as papers_router
+from .personal_skills import router as personal_skills_router
 from .projects import router as projects_router
 from .search import router as search_router
 from .settings import router as settings_router
@@ -37,6 +38,7 @@ routers = [
     cron_router,
     settings_router,
     skills_router,
+    personal_skills_router,
     swanlab_router,
     backup_router,
     formula_router,

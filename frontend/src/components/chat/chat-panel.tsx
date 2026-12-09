@@ -11,6 +11,7 @@ import {
   createConversationAPI, fetchConversationDetail, updateConversationAPI
 } from '@/hubs/chat/services/chatApi'
 import { chatGenerationManager } from '@/hubs/chat/services/chatGenerationManager'
+import { onTitleUpdated, reconcileTitle, repairOpenedTitle, titleSnapshot } from '@/hubs/chat/services/conversationTitles'
 import { useChatSubmission } from '@/hubs/chat/hooks/useChatSubmission'
 import { useFollowOutput } from '@/hubs/chat/hooks/useFollowOutput'
 import { useChatAttachments } from '@/hubs/chat/hooks/useChatAttachments'
@@ -50,6 +51,7 @@ export function ChatPanel() {
   const conversationId = useAppStore(state => state.chatConversationId)
   const setConversationId = useAppStore(state => state.setChatConversationId)
   const [isOpen, setIsOpen] = useState(false)
+  const closePanel = useCallback(() => setIsOpen(false), [])
   const [input, setInput] = useState('')
   const [selectedSkill, setSelectedSkill] = useState<ChatSkill | null>(null)
   const [routeChoice, setRouteChoice] = useState<RouteChoice>({ mode: 'auto' })
@@ -71,14 +73,21 @@ export function ChatPanel() {
   const conversationRef = useRef<Conversation | null>(null)
   const detailRequest = useRef(0)
   conversationRef.current = conversation
+  useEffect(() => onTitleUpdated((id, title) => {
+    setConversation(current => current?.id === id ? { ...current, title } : current)
+  }), [])
 
-  const load = useCallback(async (id: string) => {
+  const load = useCallback(async (id: string, repairTitle = true) => {
     if (useAppStore.getState().chatConversationId !== id) return
     const request = ++detailRequest.current
+    const before = titleSnapshot()
     const detail = await fetchConversationDetail(id)
-    if (request !== detailRequest.current || useAppStore.getState().chatConversationId !== id) return
-    if (detail) setConversation(detail)
-    else {
+    if (request !== detailRequest.current || useAppStore.getState().chatConversationId !== id || before.spaceKey !== titleSnapshot().spaceKey) return
+    if (detail) {
+      const current = reconcileTitle(detail, before)
+      setConversation(current)
+      if (repairTitle) repairOpenedTitle(current, before)
+    } else {
       setConversation(null)
       if (useAppStore.getState().chatConversationId === id) setConversationId(null)
     }
@@ -144,7 +153,7 @@ export function ChatPanel() {
           }
         }
         try {
-          await load(conversationId)
+          await load(conversationId, false)
         } finally {
           chatGenerationManager.clear(conversationId, generation)
           flushing = false
@@ -238,10 +247,12 @@ export function ChatPanel() {
               {Array.isArray(message.content) && message.content.filter(part => part.type === 'image_url').map((part, i) =>
                 <img key={i} src={part.image_url?.url} alt="用户上传图片" className="mb-2 max-w-full rounded" />)}
               {message.role === 'assistant'
-                ? <Suspense fallback={contentText(message.content)}><CompactAssistantBody content={message.content} sources={message.metadata?.ragSources} reasoning={message.metadata?.reasoning} retrieval={message.metadata?.ragRetrieval} /></Suspense>
+                ? <Suspense fallback={contentText(message.content)}><CompactAssistantBody content={message.content} sources={message.metadata?.ragSources} reasoning={message.metadata?.reasoning} retrieval={message.metadata?.ragRetrieval}
+                    conversationId={conversation?.id} workspaceRefs={message.metadata?.workspaceRefs}
+                    onOpenReference={closePanel} /></Suspense>
                 : contentText(message.content)}
-              <TaskRoutingReceipt message={message} leaf={conversation?.currentLeafId === message.id}
-                busy={isGenerating} onChoose={resolveRoute} onOpen={() => setIsOpen(false)} />
+              <TaskRoutingReceipt message={message} conversationId={conversation?.id} leaf={conversation?.currentLeafId === message.id}
+                busy={isGenerating} onChoose={resolveRoute} onOpen={closePanel} />
             </div>
           </div>)}
           {(isGenerating || streaming) && <div className="flex gap-3"><div className="flex h-8 w-8 items-center justify-center rounded-lg bg-muted"><Bot className="h-4 w-4" /></div>

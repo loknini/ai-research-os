@@ -8,7 +8,6 @@ import json
 import sys
 import tempfile
 import threading
-import time
 import uuid
 from pathlib import Path
 
@@ -154,18 +153,22 @@ async def database_and_dag_checks() -> None:
 
     original_run_node = agent_service.run_node
     lock = threading.Lock()
+    both_roots_started = threading.Event()
     active = 0
     max_active = 0
     join_input = ""
 
-    def fake_run_node(spec, input_text, space_id=None, approval_mode="manual"):
+    def fake_run_node(spec, input_text, space_id=None, approval_mode="manual", **origin):
         nonlocal active, max_active, join_input
         yield {"type": "start", "agent": spec["id"], "message": "start"}
         if spec["id"].startswith("root"):
             with lock:
                 active += 1
                 max_active = max(max_active, active)
-            time.sleep(0.16)
+                if active == 2:
+                    both_roots_started.set()
+            # Wait for actual overlap; Windows worker scheduling may exceed 160 ms.
+            both_roots_started.wait(timeout=5)
             with lock:
                 active -= 1
         else:
@@ -203,7 +206,7 @@ async def database_and_dag_checks() -> None:
     await database.create_agent_run_nodes(failed_run_id, "space-a", failure_team["nodes"])
     started: list[str] = []
 
-    def failing_run_node(spec, input_text, space_id=None, approval_mode="manual"):
+    def failing_run_node(spec, input_text, space_id=None, approval_mode="manual", **origin):
         started.append(spec["id"])
         yield {"type": "start", "agent": spec["id"], "message": "start"}
         if spec["id"] == "root-a":

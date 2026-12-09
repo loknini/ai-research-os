@@ -146,10 +146,18 @@ def _read_skill(skill_md: Path, namespace: str = "project") -> dict:
     tool_name = binding.get("toolName", _default_tool_name(name))
     if not isinstance(tool_name, str) or not _FUNCTION_NAME.fullmatch(tool_name):
         raise ValueError("invalid local toolName")
+    surfaces = binding.get("surfaces", ["team"])
+    if not isinstance(surfaces, list) or not all(s in ("team", "chat") for s in surfaces):
+        raise ValueError("surfaces must be an array of team/chat entries")
+    display_name = binding.get("displayName", name)
+    if not isinstance(display_name, str) or not display_name.strip():
+        raise ValueError("displayName must be a non-empty string")
     spec = {
         "name": tool_name,
         "source": "project",
         "skillName": name,
+        "displayName": display_name,
+        "surfaces": surfaces,
         "description": meta.get("description", ""),
         "type": "instruction",
         "body": body,
@@ -375,8 +383,8 @@ def _resolve_command(command: List[str]) -> List[str]:
     return cmd
 
 
-def get_skill_tools() -> List[Dict[str, Any]]:
-    """按本地工具 ID 暴露已启用技能的函数签名，指令正文在调用时交给模型。"""
+def get_skill_capabilities() -> List[Dict[str, Any]]:
+    """Only public metadata and schemas of enabled skills; never instructions or paths."""
     tools: List[Dict[str, Any]] = []
     for spec in _catalog().values():
         if not _is_enabled(spec):
@@ -390,17 +398,20 @@ def get_skill_tools() -> List[Dict[str, Any]]:
             params = spec.get("parameters", {"type": "object", "properties": {}})
         else:
             params = {"type": "object", "properties": {}}
-        tools.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": spec["name"],
-                    "description": spec["description"],
-                    "parameters": params,
-                },
-            }
-        )
+        tools.append({
+            "name": spec["name"], "displayName": spec.get("displayName", spec["name"]),
+            "module": "技能", "source": "skill", "policy": "safe",
+            "surfaces": (("chat", "team") if spec["source"] != "project" else spec.get("surfaces", ("team",))),
+            "description": spec["description"], "parameters": params,
+        })
     return tools
+
+
+def get_skill_tools(surface: str | None = None) -> List[Dict[str, Any]]:
+    from .tool_registry import function_schema
+
+    return [function_schema(item) for item in get_skill_capabilities()
+            if surface is None or surface in item["surfaces"]]
 
 
 def is_skill_tool(name: str) -> bool:

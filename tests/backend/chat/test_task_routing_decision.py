@@ -34,11 +34,41 @@ def decide(text, *, tasks=TASKS, **kwargs):
     "取消刚才那个任务", "我们可以调用 WorkBuddy 吗？",
     "上次你做得很好。", "Don't run it.", "我们上次的讨论很有意思。",
     "新建任务与关联任务有什么区别？", "我们可以创建任务吗？",
+    "列出我最近加入的五篇论文。", "列出我论文库里有关图像生成的论文。", "第二篇讲了什么？",
+    "我以前在哪篇笔记里讨论过这个方法？",
 ])
 def test_conversation_does_not_create_or_dispatch(text):
     result = decide(text, prior_task_id="a")
     assert result["intent"] == "chat"
     assert not result["dispatch"]
+
+
+@pytest.mark.parametrize("text", [
+    "给我新建一个任务：列出我最近加入的论文。",
+    "列出我收藏的论文，再整理成组会报告。",
+])
+def test_library_lookup_also_requested_as_work(text):
+    result = decide(text)
+    assert result["intent"] == "new"
+
+
+@pytest.mark.parametrize(("text", "inventory"), [
+    ("我们当前有多少agent呢？", True),
+    ("看看本空间有哪些专家团队", True),
+    ("列出我们当前的所有 AI Agent。", True),
+    ("现在有几个 Agent 在运行？", True),
+    ("How many agents do we have in this workspace?", True),
+    ("Agent 是什么？", False),
+    ("这篇论文有多少个 Agent？", False),
+    ("帮我搜 Agent 论文", False),
+    ("新建任务：统计当前有多少 Agent", False),
+    ("我目前有多少篇论文？", False),
+])
+def test_agent_inventory_only_matches_workspace_lookups(text, inventory):
+    assert routing.is_agent_inventory_query(text) is inventory
+    if inventory:
+        assert routing.is_plain_chat(text)
+        assert decide(text, mode="new")["intent"] == "new"
 
 
 @pytest.mark.parametrize("text, intent, dispatch", [

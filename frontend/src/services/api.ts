@@ -12,6 +12,8 @@ import { useAppStore } from '@/stores/appStore'
 const DEFAULT_TIMEOUT_MS = 30_000
 
 export interface ApiRequestOptions extends RequestInit {
+  /** Capture the originating space for requests that continue after navigation. */
+  spaceKey?: string
   /** Set to null for long-lived streams. */
   timeoutMs?: number | null
 }
@@ -53,12 +55,12 @@ function isApiUrl(input: string | URL): boolean {
   }
 }
 
-function mergeApiHeaders(input: string | URL, init: RequestInit): Headers {
+function mergeApiHeaders(input: string | URL, init: RequestInit, originatingSpace?: string): Headers {
   const headers = new Headers(init.headers)
   if (!isApiUrl(input)) return headers
 
   if (!headers.has('X-Space-Key')) {
-    const spaceKey = useAppStore.getState().spaceKey?.trim().toLowerCase()
+    const spaceKey = (originatingSpace ?? useAppStore.getState().spaceKey)?.trim().toLowerCase()
     if (spaceKey) headers.set('X-Space-Key', spaceKey)
   }
   if (!headers.has(ADMIN_TOKEN_HEADER)) {
@@ -109,12 +111,12 @@ function reportResponse(response: Response): void {
 
 /** Raw response adapter for SSE, downloads and legacy callers. */
 export async function apiRequest(input: string | URL, options: ApiRequestOptions = {}): Promise<Response> {
-  const { timeoutMs = DEFAULT_TIMEOUT_MS, ...init } = options
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, spaceKey, ...init } = options
   const { signal, cleanup } = createRequestSignal(init.signal, timeoutMs)
   try {
     const response = await fetch(input, {
       ...init,
-      headers: mergeApiHeaders(input, init),
+      headers: mergeApiHeaders(input, init, spaceKey),
       signal,
     })
     if (isApiUrl(input)) reportResponse(response)

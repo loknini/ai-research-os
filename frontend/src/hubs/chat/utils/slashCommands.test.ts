@@ -7,7 +7,8 @@ const web: ChatCommand = { name: 'web_search', title: '联网搜索', command: '
 const arxiv: ChatCommand = { ...web, name: 'arxiv_reader', title: '论文检索', command: '/skill arxiv-reader' }
 
 describe('slash command drafts', () => {
-  it.each([['/', ''], ['/skill', ''], ['/skill ', ''], ['/skill web', 'web'], ['/WEB', 'web'], ['/联网', '联网']])(
+  it.each([['/', ''], ['/skill', ''], ['/skill ', ''], ['/skill web', 'web'], ['/WEB', 'web'], ['/联网', '联网'],
+    ['/skill personal:123', 'personal:123']])(
     'recognizes command-only prefix %s', (input, query) => { expect(slashQuery(input)).toBe(query) })
   it.each(['消息中 /skill', 'https://example.org/', '/skill web_search {"query":"PCA"}', '/skill web_search PCA', '/\n']) (
     'does not open a menu while writing arguments or ordinary text: %s', input => { expect(slashQuery(input)).toBeNull() })

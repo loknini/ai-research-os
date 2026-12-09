@@ -21,7 +21,7 @@ async def get_agent_activity(space_id: str, limit: int = 50, offset: int = 0) ->
         """, (space_id,))
         overview = {"activeCount": counts["active"], "waitingCount": counts["waiting"],
                     "hasMore": offset + limit < counts["active"], "runs": []}
-        if offset >= counts["active"]:
+        if limit == 0 or offset >= counts["active"]:
             return overview
 
         rows = await _fetchall(conn, f"""

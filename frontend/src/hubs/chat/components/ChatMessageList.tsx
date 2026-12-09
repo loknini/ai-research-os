@@ -193,10 +193,12 @@ export function ChatMessageList({
                         ) : (
                           <div className="prose prose-sm dark:prose-invert max-w-none space-y-2">
                             <AssistantMessageBody
+                              conversationId={conversation.id}
                               content={message.content}
                               reasoning={message.metadata?.reasoning}
                               sources={message.metadata?.ragSources}
                               retrieval={message.metadata?.ragRetrieval}
+                              workspaceRefs={message.metadata?.workspaceRefs}
                             />
                           </div>
                         )}
@@ -207,7 +209,7 @@ export function ChatMessageList({
                         'flex flex-wrap items-center gap-1',
                         message.role === 'user' ? 'justify-end' : 'justify-start'
                       )}>
-                        <TaskRoutingReceipt message={message} leaf={conversation.currentLeafId === message.id}
+                        <TaskRoutingReceipt message={message} conversationId={conversation.id} leaf={conversation.currentLeafId === message.id}
                           busy={isGenerating} onChoose={onResolveRoute} />
                         {/* 分支导航：< N/M > —— 有兄弟版本时始终可见 */}
                         {(message.siblingCount ?? 1) > 1 && (
@@ -310,6 +312,7 @@ export function ChatMessageList({
                       <div className="bg-muted rounded-2xl px-4 py-3 max-w-full">
                         <div className="prose prose-sm dark:prose-invert max-w-none">
                           <StreamingMessageContent
+                            conversationId={conversation.id}
                             content={stripToolCallTrace(streamingContent)}
                             citationSources={streamingRagSources}
                           />

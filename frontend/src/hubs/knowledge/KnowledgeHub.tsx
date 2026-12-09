@@ -43,8 +43,15 @@ import { ObsidianFileBrowser } from './components/ObsidianFileBrowser'
 import FormulaHub from '@/hubs/formula'
 import { TeamContextRunDialog } from '@/components/agent/team-context-run-dialog'
 import { useSearchParams } from 'react-router-dom'
+import { useAppStore } from '@/stores/appStore'
+import { ReturnToChat } from '@/components/chat/return-to-chat'
 
 export default function KnowledgeHub() {
+  const spaceKey = useAppStore(state => state.spaceKey)
+  return <KnowledgeWorkspace key={spaceKey} />
+}
+
+function KnowledgeWorkspace() {
   const [searchParams, setSearchParams] = useSearchParams()
   // 状态
   const [notes, setNotes] = useState<Note[]>([])
@@ -52,7 +59,9 @@ export default function KnowledgeHub() {
   const [showEditor, setShowEditor] = useState(false)
   const [editingNote, setEditingNote] = useState<Note | null>(null)
   const [deletingNote, setDeletingNote] = useState<Note | null>(null)
-  const [selectedNote, setSelectedNote] = useState<Note | null>(null)
+  const linkedNoteId = searchParams.get('note')
+  const selectedNote = notes.find(note => note.id === linkedNoteId) ?? null
+  const [notesLoaded, setNotesLoaded] = useState(false)
 
   // Obsidian Vault 状态
   const [obsidianVaults, setObsidianVaults] = useState<ObsidianVault[]>([])
@@ -101,6 +110,19 @@ export default function KnowledgeHub() {
   const [formulaOpen, setFormulaOpen] = useState(false)
   const [showKnowledgeTeam, setShowKnowledgeTeam] = useState(false)
   const [knowledgeTeamId, setKnowledgeTeamId] = useState('builtin-knowledge-synthesis')
+  const selectNote = (id: string | null) => {
+    const next = new URLSearchParams(searchParams)
+    if (id !== linkedNoteId) next.delete('fromChat')
+    if (id) next.set('note', id)
+    else next.delete('note')
+    setSearchParams(next, { replace: true })
+  }
+
+  useEffect(() => {
+    if (!linkedNoteId) return
+    setActiveTab('local')
+    setShowEditor(false)
+  }, [linkedNoteId])
 
   useEffect(() => {
     if (searchParams.get('action') !== 'knowledge-synthesis') return
@@ -129,6 +151,7 @@ export default function KnowledgeHub() {
     try {
       const data = await fetchNotes()
       setNotes(data)
+      setNotesLoaded(true)
     } catch (error) {
       console.error('Failed to load data:', error)
       toast({ title: '加载失败', description: '无法加载笔记数据', variant: 'error' })
@@ -305,7 +328,7 @@ export default function KnowledgeHub() {
       if (ok) {
         toast({ title: '笔记已删除', variant: 'success' })
         setDeletingNote(null)
-        if (selectedNote?.id === deletingNote.id) setSelectedNote(null)
+        if (linkedNoteId === deletingNote.id) selectNote(null)
         loadData()
       }
     } catch (error) {
@@ -328,6 +351,7 @@ export default function KnowledgeHub() {
         title="知识库"
         actions={
           <>
+          {linkedNoteId && <ReturnToChat conversationId={searchParams.get('fromChat')} />}
           <HeaderAction
             icon={BrainCircuit}
             label="知识综合"
@@ -337,6 +361,7 @@ export default function KnowledgeHub() {
             icon={Plus}
             label="新建笔记"
             onClick={() => {
+              if (linkedNoteId) selectNote(null)
               setEditingNote(null)
               setFormData({ title: '', content: '', type: 'note', tags: [], isFavorite: false })
               setShowEditor(true)
@@ -367,7 +392,7 @@ export default function KnowledgeHub() {
                 ? 'text-primary border-b-2 border-primary'
                 : 'text-muted-foreground hover:text-foreground'
             )}
-            onClick={() => setActiveTab('obsidian')}
+            onClick={() => { if (linkedNoteId) selectNote(null); setActiveTab('obsidian') }}
           >
             <Link2 className="w-4 h-4" />
             Obsidian
@@ -384,7 +409,7 @@ export default function KnowledgeHub() {
                 ? 'text-primary border-b-2 border-primary'
                 : 'text-muted-foreground hover:text-foreground'
             )}
-            onClick={() => setActiveTab('formula')}
+            onClick={() => { if (linkedNoteId) selectNote(null); setActiveTab('formula') }}
           >
             <FunctionSquare className="w-4 h-4" />
             公式工具
@@ -585,6 +610,9 @@ export default function KnowledgeHub() {
             )}
           </div>
 
+          {linkedNoteId && notesLoaded && !selectedNote && (
+            <p role="status" className="px-6 pb-2 text-sm text-muted-foreground">当前空间未能读取这篇笔记。</p>
+          )}
           {/* 笔记列表 */}
           <ScrollArea className="flex-1 px-6 pb-6">
             {activeTab === 'local' ? (
@@ -606,7 +634,7 @@ export default function KnowledgeHub() {
                       key={note.id}
                       note={note}
                       isSelected={selectedNote?.id === note.id}
-                      onSelect={setSelectedNote}
+                      onSelect={item => selectNote(item.id)}
                     />
                   ))}
                 </div>

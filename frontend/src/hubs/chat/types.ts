@@ -37,6 +37,12 @@ interface ChatContentPart {
 // 消息类型
 export interface ChatSkill { name: string; title: string }
 export interface ChatAttachment { id: string; fileName: string; fileSize: number; pageCount: number; charCount: number; fileType: 'pdf' }
+export interface WorkspaceItem { id: string; title: string }
+export interface WorkspaceRefs {
+  papers?: WorkspaceItem[]
+  notes?: (WorkspaceItem & { excerpt?: string })[]
+  focusPaper?: WorkspaceItem
+}
 
 interface Message {
   id: string

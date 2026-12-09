@@ -65,6 +65,57 @@ async def get_paper_by_id(paper_id: str, space_id: str = DEFAULT_SPACE) -> Optio
         return paper_to_dict(row) if row else None
 
 
+# The fetcher stores epoch milliseconds, while earlier and manual inserts use seconds.
+_LIBRARY_PAPER_COLUMNS = """
+    id, substr(title, 1, 600) AS title, authors, arxiv_id, published_date, is_favorite,
+    CASE WHEN added_at < 100000000000 THEN added_at * 1000 ELSE added_at END AS added_ms
+"""
+
+
+def _library_paper_header(row: aiosqlite.Row) -> dict:
+    authors = json.loads(row["authors"])
+    return {"id": row["id"], "title": row["title"],
+            "authors": [str(author)[:120] for author in authors[:12]], "authorCount": len(authors),
+            "arxivId": row["arxiv_id"], "publishedDate": row["published_date"],
+            "addedAt": row["added_ms"], "isFavorite": bool(row["is_favorite"])}
+
+
+async def get_library_paper_row(paper_id: str, space_id: str, text_limit: int) -> Optional[dict]:
+    """Read only the catalog fields shown to the model plus bounded abstract and summary."""
+    async with get_db() as conn:
+        row = await _fetchone(conn,
+            "SELECT " + _LIBRARY_PAPER_COLUMNS + ", categories, substr(abstract, 1, ?) AS abstract, "
+            "substr(summary, 1, ?) AS summary FROM papers WHERE id = ? AND space_id = ?",
+            (text_limit, text_limit, paper_id, space_id))
+    if row is None:
+        return None
+    return {**_library_paper_header(row), "abstract": row["abstract"], "summary": row["summary"],
+            "categories": json.loads(row["categories"]) if row["categories"] else []}
+
+
+async def list_library_paper_rows(space_id: str, *, query: str, favorite: Optional[bool],
+                                  sort: str, limit: int, offset: int) -> dict:
+    """Page through matching titles in a single SQLite read snapshot."""
+    order = {"added": "added_ms", "published": "julianday(published_date)"}[sort]
+    where = " WHERE space_id = :space"
+    params = {"space": space_id, "query": query, "favorite": favorite,
+              "limit": limit, "offset": offset}
+    if favorite is not None:
+        where += " AND is_favorite = :favorite"
+    if query:
+        where += """ AND (instr(lower(title), lower(:query)) > 0
+            OR instr(lower(abstract), lower(:query)) > 0
+            OR instr(lower(arxiv_id), lower(:query)) > 0
+            OR EXISTS (SELECT 1 FROM json_each(papers.authors)
+                       WHERE instr(lower(value), lower(:query)) > 0))"""
+    async with get_db() as conn:
+        await conn.execute("BEGIN")
+        total = await _fetchone(conn, "SELECT COUNT(*) AS n FROM papers" + where, params)
+        rows = await _fetchall(conn, "SELECT " + _LIBRARY_PAPER_COLUMNS + " FROM papers" + where +
+            f" ORDER BY {order} DESC, id ASC LIMIT :limit OFFSET :offset", params)
+    return {"total": total["n"], "papers": [_library_paper_header(row) for row in rows]}
+
+
 async def get_paper_by_arxiv(arxiv_id: str, space_id: str = DEFAULT_SPACE) -> Optional[Dict[str, Any]]:
     """根据 arXiv ID 获取论文（按空间过滤，用于写前去重）"""
     async with get_db() as conn:
@@ -219,6 +270,8 @@ __all__ = [
     "paper_to_dict",
     "get_all_papers",
     "get_paper_by_id",
+    "list_library_paper_rows",
+    "get_library_paper_row",
     "get_paper_by_arxiv",
     "insert_paper",
     "update_paper",

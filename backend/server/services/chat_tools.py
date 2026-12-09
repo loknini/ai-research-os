@@ -3,26 +3,20 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from .. import skills_bridge, tool_registry
-
-
-CHAT_TOOL_NAMES = frozenset({
-    "get_stats", "create_note", "create_task", "create_project",
-    "web_search", "arxiv_reader",
-})
+from .. import tool_registry
 
 
 def get_chat_tools() -> list[dict[str, Any]]:
     """仅返回明确允许且当前可用的工具，包括已启用的搜索技能。"""
-    tools = []
-    for tool in tool_registry.get_tools():
-        name = tool["function"]["name"]
-        if name not in CHAT_TOOL_NAMES and not skills_bridge.is_external_skill(name):
-            continue
-        spec = tool_registry.get_spec(name)
-        if spec is None or spec.policy != tool_registry.POLICY_DANGEROUS:
-            tools.append(tool)
-    return tools
+    return tool_registry.get_tools("chat")
+
+
+def scoped_chat_tools(tool_names: list[str] | None, tools: list[dict] | None = None) -> tuple[list[dict], set[str]]:
+    tools = get_chat_tools() if tools is None else tools
+    default_names = {item["function"]["name"] for item in tools}
+    if tool_names is not None:
+        tools = [item for item in tools if item["function"]["name"] in tool_names]
+    return tools, default_names
 
 
 def unavailable_chat_tool(name: str, *, expert_restricted: bool = False) -> dict[str, Any]:
@@ -46,7 +40,7 @@ def execute_chat_tool(
     name: str, parameters: dict[str, Any], space_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """执行前再次检查范围，防止模型、技能指引或旧会话越界。"""
-    if name not in {tool["function"]["name"] for tool in get_chat_tools()}:
+    if name not in {item["name"] for item in tool_registry.list_tool_capabilities("chat")}:
         return unavailable_chat_tool(name)
     # Chat 不创建审批任务。部署级强制审批覆盖仍由注册表拒绝处理。
     return tool_registry.execute(

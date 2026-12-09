@@ -5,8 +5,13 @@ import asyncio
 import json
 import re
 import unicodedata
+from difflib import SequenceMatcher
 
 from ..llm import llm_client
+from .chat_retrieval import needs_indexed_documents, project_documents_only
+from .paper_dispatch import unquoted_instruction
+from .run_progress import is_run_progress_question
+from .skill_evolution import allows_skill_save
 
 
 _CHAT_ONLY = re.compile(r"只(?:想)?聊|随便聊|仅讨论|只(?:想|是)?问|just chat|just asking", re.I)
@@ -54,7 +59,8 @@ _REQUEST = re.compile(
     r"^(?:(?:please|could you|can you)\s+)*(?:create|generate|run|write|compare|"
     r"summarize|implement|fix|review|verify|calculate|draft|build)\b", re.I,
 )
-_ASSIGN = re.compile(r"派给|派发给?|交给.{1,24}(?:团队|专家|agent)|后台执行|立即执行|现在执行|\bdispatch\b", re.I)
+_ASSIGN = re.compile(r"派给|派发给?|(?:交给|委托|让|请).{0,24}(?:团队|专家|agent).{0,12}(?:研读|分析|评审|负责)|"
+                     r"交给.{0,24}(?:团队|专家|agent)|后台执行|立即执行|现在执行|\bdispatch\b", re.I)
 _HOST = r"(?:codex|workbuddy|deepseek\s*[- ]?harness|deepseek\s*super\s*[- ]?agent|claude\s*code)"
 _EXTERNAL = re.compile(
     rf"(?:交给|派(?:发)?给|委托|调用|指派|请|让|使用|用)\s*(?:本机的?|桌面的?)?\s*{_HOST}(?![a-z0-9])|"
@@ -69,7 +75,81 @@ _NO_DISPATCH = re.compile(
     r"(?:不用|不要|不必|别|不想|先不|暂不|无需)(?:再|自动|马上|立即)?(?:帮我)?"
     r"(?:派发|派工|开工|负责|执行|开跑|运行|做)|\b(?:don't|do not) (?:run|execute|dispatch)\b", re.I,
 )
+_DISCUSS_ASSIGNMENT = re.compile(
+    r"(?:不要|不必|不用|别|暂不|先不|禁止|不建议|不应).{0,35}(?:派给|交给|指派|派发|委托)|"
+    r"(?:交给|派给|委托|让)(?:谁|哪(?:个|一个|些)|什么)(?:团队|专家)?|"
+    r"^(?:请问|我想知道|想问问|我在考虑)?(?:我(?:们)?(?:该|应|可以)|能不能|可不可以|是否|要不要|是否应该).{0,45}(?:交给|派给|派发|委托)|"
+    r"(?:怎么|如何|怎样|能否|是否|可不可以|讨论|说说|讲讲|解释|举例|假如|假设|我在想).{0,18}(?:让|交给|派给|指派|派发|委托).{0,18}(?:团队|专家|别人|agent)"
+)
 _CLOSED = {"done", "completed", "archived", "cancelled"}
+
+_EXCLUDE_WORKSPACE = re.compile(
+    r"(?:不用|不要|不必|无需|别|不许|禁止)(?:再|去)?(?:"
+    r"(?:查[询找看]?|读取?|搜[索]?|检索|参考|引用|用|使用|结合)\s*(?:我(?:们)?的|本地|工作(?:区|台)(?:中|里)?的?|个人|已保存的)?"
+    r"(?:资料|材料|文件|论文|笔记|数据|文档|内容|知识库|论文库|笔记库|知识增强)|"
+    r"(?:我(?:们)?的|本地|个人|工作区的)(?:资料|材料|文件|论文|笔记|数据|文档|内容)|知识增强)"
+    r"|(?:只|仅)(?:允许)?(?:使用|参考|用|看|读|分析|依据|根据|基于|结合)\s*(?:我|本轮|这次|当前|刚刚?|上传|提供|给出|发来|手头|的|这份|这个|\s)*"
+    r"(?:附件|PDF|材料|文件|本条消息|这条消息)"
+    r"|\b(?:only (?:use|read|consider) (?:the |my |this )?(?:uploaded |attached )?(?:pdf|attachment)|"
+    r"do not (?:use|search|reference) (?:my|the) (?:workspace|library|notes|files))\b", re.I)
+
+
+def excludes_workspace_sources(text: str) -> bool:
+    """Honor a source restriction described by the user, ignoring quoted document titles."""
+    return bool(_EXCLUDE_WORKSPACE.search(unquoted_instruction(text)))
+
+_LIBRARY_LIST = re.compile(
+    r"(?:列出|列举|显示|看看|查看|有哪些|查找|查一下|搜索).{0,24}"
+    r"(?:论文库|笔记库|我的笔记|我的论文|(?:最近|最新|已)?(?:加入|入库|添加|收藏|保存|导入)的?.{0,10}(?:论文|笔记))"
+    r"|(?:论文库|笔记库|我的论文|我的笔记).{0,15}(?:有哪些|有什么|有多少|列出|查找|搜索)"
+    r"|(?:哪[一篇些份条]+|哪些).{0,5}笔记.{0,15}(?:提到|提及|讨论|记录|写过)"
+    r"|\b(?:list|show|find|search)\b.{0,32}\b(?:my|library|saved|added|imported)\b.{0,24}\b(?:papers|notes)\b",
+    re.I,
+)
+_PAPER_FOLLOWUP = re.compile(
+    r"^(?:(?:请问|那|那么|请|讲讲|介绍一下|总结一下)\s*)*"
+    r"(?:第[一二两三四五六七八九十百\d]+篇|这篇|那篇)"
+    r"|\b(?:the (?:first|second|third|fourth|fifth) paper|paper (?:number |#)?\d+)\b", re.I)
+_LIBRARY_DELIVERABLE = re.compile(r"(?:整理成|写成|撰写|制作|做成|交付|生成.{0,8}(?:报告|综述|周报|草稿))")
+
+# Only short inventory lookups take the direct statistics path. An open-ended
+# question about agents in a paper or a request to create a task keeps its own context.
+_AGENT_ENTITY = r"(?:(?:AI\s*)?agents?(?:团队|运行)?|智能体|专家团队|角色模板|团队节点)"
+_AGENT_STATE = r"(?:正在运行|运行中|运行|活跃|可用|已配置|内置|自定义)"
+_LOCAL_SCOPE = r"(?:我们?|本空间|当前空间|这个工作台|工作台|系统|当前|现在|目前|这里|里面|里|的)"
+_AGENT_INVENTORY = re.compile(
+    rf"(?:(?:请问|麻烦|帮我|请|查一下|看看|一共|总共|{_LOCAL_SCOPE})\s*)*"
+    rf"(?:(?:有?多少个?|有?几个|有哪些|有什么|列出|列举|查看|统计一下)\s*"
+    rf"(?:(?:所有|全部|{_LOCAL_SCOPE})\s*)*"
+    rf"(?:{_AGENT_STATE}的?\s*)?{_AGENT_ENTITY}(?:\s*(?:在|正在)运行)?"
+    rf"|(?:{_AGENT_STATE}的?\s*)?{_AGENT_ENTITY}\s*(?:的?数量(?:是多少)?|有多少个?|有几个|有哪些|列表))"
+    r"\s*[呢啊呀吗]?[？?。！!]*",
+    re.I,
+)
+_EN_AGENT_INVENTORY = re.compile(
+    r"(?:how many|list|show)\s+(?:our\s+|the\s+)?(?:active\s+|available\s+|built-in\s+|custom\s+)?"
+    r"(?:agents?|expert teams?|role templates?)(?:\s+(?:do we have|are (?:there|(?:currently )?running)))?"
+    r"(?:\s+(?:here|now|in (?:this|our) workspace))?[?.!]*", re.I,
+)
+
+
+def is_agent_inventory_query(text: str) -> bool:
+    query = unicodedata.normalize("NFKC", text).strip()
+    return bool(_AGENT_INVENTORY.fullmatch(query) or _EN_AGENT_INVENTORY.fullmatch(query))
+
+
+def library_read_tool(text: str, *, has_paper_reference: bool = True) -> str | None:
+    """Recognize direct lookups before task dispatch or whole-library retrieval."""
+    if _NEW.search(text) or _RECORD.search(text) or _ASSIGN.search(text) or _EXTERNAL.search(text):
+        return None
+    if _LIBRARY_DELIVERABLE.search(text):
+        return None
+    match = _LIBRARY_LIST.search(text)
+    if match:
+        return "search_library_notes" if re.search(r"笔记|\bnotes\b", match[0], re.I) else "list_library_papers"
+    if has_paper_reference and _PAPER_FOLLOWUP.search(text):
+        return "read_library_paper"
+    return None
 
 
 def _normalized(value: str) -> str:
@@ -112,6 +192,26 @@ def _matches(text: str, tasks: list[dict]) -> tuple[list[dict], bool]:
     if not scored:
         return [], False
     return [task for score, task in scored if score >= scored[0][0] * 0.8], False
+
+
+def team_matching_focus(focus: str, teams: list[dict]) -> tuple[str, str] | None:
+    """Return a unique topical match and the phrase shared with the team's declaration."""
+    signal = _terms(focus) - {"论文", "方法", "分析", "实验", "怎么", "结果", "比较", "研读"}
+    matches = []
+    for team in teams:
+        expertise = f"{team['name']} {team.get('description', '')}".casefold()
+        common = signal & _terms(expertise)
+        if len(common) < 2 and not any(term.isascii() and len(term) >= 3 for term in common):
+            continue
+        block = SequenceMatcher(None, focus.casefold(), expertise).find_longest_match()
+        phrase = expertise[block.b:block.b + block.size].strip()
+        if not any(term in phrase for term in common):
+            phrase = sorted(common, key=lambda term: (-len(term), term))[0]
+        matches.append((len(common), team["id"], phrase))
+    matches.sort(reverse=True)
+    if matches and (len(matches) == 1 or matches[0][0] > matches[1][0]):
+        return matches[0][1], matches[0][2]
+    return None
 
 
 def select_task_team(text: str, teams: list[dict]) -> str | None:
@@ -177,13 +277,27 @@ async def _interpret(text: str, candidates: list[dict]) -> dict:
     return result
 
 
-def is_plain_chat(text: str) -> bool:
+def is_plain_chat(text: str, *, skill_focus: bool = False) -> bool:
     """Recognize ordinary conversation before loading a space's task catalog."""
-    if _CHAT_ONLY.search(text) or _NO_ACTION.search(text) or text.startswith("/"):
+    text = unquoted_instruction(text)
+    if not text or not re.search(r"\w", text):
+        return True
+    if (_CHAT_ONLY.search(text) or _NO_ACTION.search(text) or text.startswith("/")
+            or excludes_workspace_sources(text) or project_documents_only(text)):
+        return True
+    if is_agent_inventory_query(text) or is_run_progress_question(text) or library_read_tool(text) or _DISCUSS_ASSIGNMENT.search(text):
+        return True
+    if needs_indexed_documents([], text, None) and not (
+        _ASSIGN.search(text) or _NEW.search(text) or _RECORD.search(text) or _EXTERNAL.search(text)
+    ):
+        return True
+    if allows_skill_save(text, has_focus=skill_focus) and not (
+        _NEW.search(text) or _RECORD.search(text) or _ASSIGN.search(text) or _EXTERNAL.search(text)
+    ):
         return True
     if _QUESTION.search(text) and not re.search(r"(?:任务|待办|备忘)\s*[:：]", text):
         return True
-    return bool((_NO_DISPATCH.search(text) or _CHAT_TOOL.search(text))
+    return bool((_NO_DISPATCH.search(text) or (_CHAT_TOOL.search(text) and not _ASSIGN.search(text)))
                 and not (_NEW.search(text) or _RECORD.search(text)))
 
 
@@ -196,20 +310,21 @@ async def decide_task_route(text: str, *, tasks: list[dict], projects: list[dict
         return _plan("chat")
     if mode not in {"auto", "new", "existing"}:
         raise ValueError("未知的任务关联方式")
-    new = bool(_NEW.search(text))
-    follow = bool(_FOLLOW.search(text))
-    record = bool(_RECORD.search(text))
-    no_dispatch = bool(_NO_DISPATCH.search(text))
-    execute = bool(_REQUEST.search(text) or _ASSIGN.search(text))
-    resume = bool(_RESUME_WORK.search(text))
-    update = bool(_UPDATE.search(text))
+    instruction = unquoted_instruction(text)
+    new = bool(_NEW.search(instruction))
+    follow = bool(_FOLLOW.search(instruction))
+    record = bool(_RECORD.search(instruction))
+    no_dispatch = bool(_NO_DISPATCH.search(instruction))
+    execute = bool(_REQUEST.search(instruction) or _ASSIGN.search(instruction))
+    resume = bool(_RESUME_WORK.search(instruction))
+    update = bool(_UPDATE.search(instruction))
     if mode == "auto":
         if is_plain_chat(text):
             return _plan("chat")
-        if _EXTERNAL.search(text):
+        if _EXTERNAL.search(instruction):
             return _plan("clarify", message="这里还不能向该外部 Agent 派发。可选择使用本工作台新建或关联任务。")
     # "另外" starts a separate deliverable only if the user actually asks for work.
-    new = new or bool(execute and re.search(r"顺便|另外|单独|另一个任务", text))
+    new = new or bool(execute and re.search(r"顺便|另外|单独|另一个任务", instruction))
 
     scoped_projects = {p["id"]: p for p in projects if p.get("status") != "archived"}
     if project_id and project_id not in scoped_projects:
@@ -239,7 +354,7 @@ async def decide_task_route(text: str, *, tasks: list[dict], projects: list[dict
     else:
         task = None
         if not ((follow and (resume or update)) or record or execute):
-            result = await _interpret(text, matches or ([prior] if prior else []))
+            result = await _interpret(instruction, matches or ([prior] if prior else []))
             intent = result.get("intent", "chat")
             if intent == "chat":
                 return _plan("chat")
@@ -262,6 +377,6 @@ async def decide_task_route(text: str, *, tasks: list[dict], projects: list[dict
     if task is None and not project_id and prior and re.search(r"顺便|这篇|这个项目|同一项目", text):
         project_id = prior.get("projectId")
     # Pure context corrections and explicit save-only requests do not start a run.
-    dispatch = not no_dispatch and (not record or bool(_ASSIGN.search(text))) and (
+    dispatch = not no_dispatch and (not record or bool(_ASSIGN.search(instruction))) and (
         execute or (follow and resume and not update))
     return _plan(intent, task=task, title=title, project_id=project_id, dispatch=dispatch)

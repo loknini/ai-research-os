@@ -74,12 +74,18 @@ X-Admin-Token: <ADMIN_TOKEN>
 | POST | `/api/agent/runs` | 提交后台运行，**立即返回** `{runId, status:"running"}`，不阻塞 |
 | GET | `/api/agent/runs?projectId=&limit=50` | 运行列表（limit 1..200） |
 | GET | `/api/agent/activity?limit=50&offset=0` | 当前空间排队和执行中的运行，待工具审批的运行优先。返回全空间在途运行数 `activeCount`、其中待审批的运行数 `waitingCount`、分页标志 `hasMore` 和本页 `runs`（limit 1..100）。记录包含任务和项目名称（可空）、正在工作的节点、执行阶段、待批工具及最近事件摘要。 |
-| GET | `/api/agent/runs/{run_id}?after=0` | 轮询单个运行，返回 `{run, events[], pendingApprovals[], done}`；`after` 为事件游标 |
+| GET | `/api/agent/runs/{run_id}?after=0` | 运行详情，含 `run`、`events`、`nodes`、`primaryOutput`、`pendingApprovals`、`delivery` 和 `done`。`after` 为事件游标 |
+| GET | `/api/agent/runs/{run_id}/status` | 当前空间的运行摘要，返回 `{success,run}`。`run` 含状态、团队名、节点状态和错误、待审批数量、最多 20 个待审批工具与节点，以及笔记交付状态 `delivery` |
+| POST | `/api/agent/runs/{run_id}/note` | 无请求体。将已完成运行的主输出保存为笔记，或重试失败的交付，返回 `{success,delivery}`。当前空间找不到运行时返回 404，运行未成功完成或保存失败时返回 409 |
 | GET | `/api/agent/runs/{run_id}/stream` | **SSE** 实时事件流（DB 轮询 0.6s，跨 worker 安全） |
 | POST | `/api/agent/runs/{run_id}/cancel` | 取消运行（内存 Event + DB 状态双写） |
 | POST | `/api/agent/runs/{run_id}/approvals/{approval_id}` | **工具审批决策**：`{approved: bool}`；仅 pending 生效，决策后 runner 轮询恢复 |
 | GET | `/api/agent/runs/{run_id}/approvals` | 列出该运行全部工具审批记录（含历史，审计用） |
 | GET | `/api/agent/runs/{run_id}/replay` | **可重放会话日志**：按 `(phase, round)` 返回模型实际看到的消息序列 |
+
+`delivery` 在尚无保存请求时为 `null`，登记后包含 `status`（`pending`、`saved`、`failed`）、`noteId`、`noteAvailable`、`error`。用户在委托中明确要求保存且具有笔记写入权限时，服务端登记自动交付。运行成功后即使关闭聊天页也会写入笔记。运行历史中的手动保存与后台交付共享同一回执，重复保存返回已有结果。用户删除笔记后回执保留原 ID，`noteAvailable` 变为 `false`。
+
+聊天只读工具 `read_run_status` 默认查询当前消息分支最近的委托。指定可选的 `runId` 可查询该分支的更早委托。服务端从当前空间已保存的用户消息沿父链核对派发回执。
 
 **请求体**（`POST /runs`）：
 
@@ -111,7 +117,7 @@ X-Admin-Token: <ADMIN_TOKEN>
 | GET / POST | `/api/agent/role-templates` | 内置与用户角色模板列表 / 创建 |
 | PUT / DELETE | `/api/agent/role-templates/{id}` | 更新 / 删除用户模板 |
 | POST | `/api/agent/role-templates/{id}/clone` | 复制模板快照 |
-| GET | `/api/agent/tools` | 工具名、说明、来源和安全策略 |
+| GET | `/api/agent/tools` | 团队可配置的工具目录，包含稳定 ID、显示名、模块、说明、来源、策略和开放入口 |
 
 团队定义固定 `schemaVersion: 1`。保存及导入会校验节点/边唯一性、端点、无环、所有节点可达主要输出、模型参数及 JSON Schema；缺失工具仅警告，运行时自动剔除。
 
@@ -183,14 +189,23 @@ DAG 运行还会发送 `node_queued` / `node_start` / `node_complete` / `node_fa
 | GET | `/api/chat/conversations/{id}/attachments/{attachment_id}/file` | 当前空间、会话内的 PDF 原文，供预览页码与坐标定位 |
 | DELETE | `/api/chat/conversations/{id}/attachments/{attachment_id}` | 移除未被消息引用的上传附件；已引用返回 409，随会话删除统一清理 |
 | GET | `/api/chat/commands` | 当前已启用且 Chat 可手动调用的技能；可选 `conversationId` 按会话专家工具子集过滤，同空间会话可读，其他空间或不存在的会话返回 404，无需管理员权限 |
+| GET | `/api/chat/capabilities` | 当前启用且可配置给聊天专家的工具目录。此列表包含专家尚未勾选的工具，用于重新启用。需要空间键 |
 
 任务识别请求必须给出 `conversationId`、`messageId`。服务端在当前空间读取原文。`mode` 默认 `auto`，也支持 `chat`、`new`、`existing`。手动选择可传 `taskId`、`projectId` 和 `dispatch`；`dispatch: false` 只记录关联，`true` 为该任务提交后台运行。`teamId` 可指定当前空间中接受该输入的普通 DAG 团队。
 
 响应的 `routing.kind` 为 `chat`、`new`、`existing` 或 `clarify`。任务回执含 `taskId`，派发回执另含 `runId`、`teamName`。收到 `clarify` 可使用同一消息 ID 并提交候选任务或项目进行消歧。已落实的回执在重试和刷新后保持一致，位于用户消息的 `metadata.taskRouting`。普通对话随后调用流式接口并传 `taskRouted: true`，显式选择只聊天时另传 `chatOnly: true`。
 
+论文委托按当前分支展示的顺序解析“第二篇”等引用，按当前空间与会话专家权限核验资料。论文派发回执的 `papers` 为 `[{id,title}]`，`teamReason` 标明团队选择依据，有明确重点时 `reviewFocus` 保留用户指定的研究问题。授权自动保存最终笔记时另含 `noteRequested: true`。论文快照的 `evidenceSource` 为 `indexed_pdf`、`abstract`、`summary` 或 `metadata_only`，`evidence` 含已取到的正文片段和页码。
+
+论文引用需要澄清时返回 `kind: "clarify"`、`clarificationType: "paper"`、`message` 和 `paperCandidates: [{id,title}]`。使用同一组 `conversationId`、`messageId`，附加所选 `paperId` 可继续。服务端核对该 ID 是否属于这条回执，并重新检查论文是否仍在本空间。候选清单为空时可在新消息中用《完整题名》或 arXiv ID 指定论文。
+
+指定研读重点且读到正文时，论文快照带 `evidenceSelection`。`focus_first` 表示优先提供该篇论文中命中的片段，`focusMatchChunkIds` 列出其 ID。`document_order` 表示按原顺序取样。两种模式均遵守同一份证据预算。
+
 请求可包含 `skill: {"name":"web-search"}` 或 `skill: {"name":"arxiv-reader"}`，也接受原工具 ID `web_search`、`arxiv_reader`。后端从最新用户消息提取关键词、网页链接或 arXiv ID/链接。结构化选择和手动 `/skill` 都按同一工具 ID 检查会话权限，本轮跳过自动 RAG。空查询返回 400。用户消息的 `metadata.skill` 保存所选技能，用于编辑重答和重新生成。
 
 空间键通过 `get_space_id` 解析。命令列表提供 `name/command/title/description/argumentHint/example/template`。外部技能的命令使用来源限定的唯一工具 ID，例如 `/skill workbuddy-arxiv-reader`，支持直接跟上自然语言任务。技能指引和参考文件以工具消息返回，模型可继续使用当前会话允许的工具。命令列表不暴露宿主路径或执行配置。
+
+当前空间已启用的个人技能使用 `name: "personal:<id>"`。这类命令另带 `toolName: "read_personal_skill"`，表示专家配置所需的读取权限。选中的个人技能提供操作方法，本轮仍可结合知识增强、附件或同一分支里的论文清单。
 
 请求可包含 `attachment_ids: ["uuid", ...]`（最多 20），必须同时有 `conversationId`。每个 ID 校验当前空间与会话归属，不匹配返回 404。前端仅从当前消息分支的用户消息 `metadata.attachments` 收集 ID；图片继续使用 `image_url`。有 PDF 的请求以会话附件为证据范围，跳过全局 RAG；解析和有界关键词检索不触发全库索引或嵌入，短文完整提供，长文按问题与最近对话选片段。返回引用增加 `attachmentId/conversationId`，页码和坐标沿用 `provenance`。
 
@@ -201,6 +216,7 @@ DAG 运行还会发送 `node_queued` / `node_start` / `node_complete` / `node_fa
 | `text` | 增量文本内容 |
 | `tool_start` | 工具调用开始（名称 + 参数） |
 | `tool_result` | 工具执行结果 |
+| `workspace_refs` | 本轮已展示的有序论文、笔记和当前论文引用，保存在助手消息的 `metadata.workspaceRefs`。携带 `conversationId` 和已保存用户消息的 `userMessageId` 可在该分支继续追问。 |
 | `context` | `{estimated_tokens, limit, compressed}`，前端据此显示上下文占用 |
 | `error` | 错误信息 |
 | `rag_sources` | 实际引用的全局文档或会话 PDF；附件模式 `mode=attachments`，与全局 `rag_enabled` 独立 |
@@ -217,6 +233,7 @@ Chat 支持多轮工具调用（ReAct）、空间记忆与 `/skill` 命令。估
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/papers?limit=100&offset=0` | 论文列表 |
+| GET | `/api/papers/record?paperId=...` | 按当前空间和完整记录 ID 打开一篇论文，返回 `{success, paper}`，找不到时返回 404 |
 | POST | `/api/papers/fetch` | 从 arXiv 抓取并入库，返回 `{papers, inserted, count, total}`。兼容 query 参数（`?max=10&keywords=...`，前端契约）与 JSON body（`{"query", "keywords": [...], "max_results"}`）；query 优先 |
 | POST | `/api/papers/batch` | 批量导入所选论文，按当前空间的 arXiv ID 去重 |
 | DELETE | `/api/papers/{paper_id}` | 删除 |
@@ -284,7 +301,7 @@ Chat 支持多轮工具调用（ReAct）、空间记忆与 `/skill` 命令。估
 | POST | `/api/conversations` | 创建（可带初始 messages） |
 | GET | `/api/conversations/{id}` | 详情 |
 | PUT | `/api/conversations/{id}` | 更新 title / updatedAt；metadata 按字段合并，expert 由专用接口维护 |
-| POST | `/api/conversations/{id}/summarize-title` | 从当前问答提炼主题标题，`force=true` 手动重命名 |
+| POST | `/api/conversations/{id}/summarize-title` | 给默认标题的会话自动命名，支持当前分支问答或已分派的任务。传 `force=true` 可手动重新提炼 |
 | GET | `/api/conversations/expert-templates` | 内置只读模板与当前空间自定义模板列表 |
 | POST | `/api/conversations/expert-templates` | 创建当前空间的自定义专家模板 |
 | PUT | `/api/conversations/expert-templates/{template_id}` | 更新自定义模板，不改变会话快照 |
@@ -362,6 +379,24 @@ LLM 有效配置优先读取 `global_config`。其他 Worker 在 5 秒缓存过�
 | POST | `/api/skills/{name}/run` | 以包名或工具 ID 调用已启用的技能，按 `X-Space-Key` 传递当前空间 |
 
 管理客户端应使用列表返回的唯一 `name` 进行启停和调用，同名技能可分别启用。外部技能的运行请求示例为 `{"params":{}}`（读取正文）和 `{"params":{"reference":"references/guide.md"}}`（读取参考文件）。外部包的源文件及原宿主的开关保持只读。
+
+### 14.1 个人技能 `/api/personal-skills`
+
+每个请求都使用 `X-Space-Key`。以下路径相对于 `/api/personal-skills`。创建和编辑接收 `name`（1–80 字符）、`description`（1–512 字符）、`instructions`（1–16000 字符）和 `enabled`。创建时 `enabled` 默认为真，编辑时四项均必填。名称在当前空间内唯一，可改名，技能 ID 一直保留。
+
+| 方法 | 路径 | 返回与行为 |
+|---|---|---|
+| GET | 根路径 | `skills`，包含启用、停用技能的简介与版本号 |
+| POST | 根路径 | 201 和 `skill`，首次保存为 v1 |
+| GET | `/{id}` | `skill`，包含当前版本正文 |
+| PUT | `/{id}` | 另传 `expectedVersion`。内容有变化时创建下一版本，返回 `skill` |
+| GET | `/{id}/versions` | `versions`，从新到旧的版本摘要，时间为 Unix 毫秒 |
+| GET | `/{id}/versions/{version}` | `version`，包含该版本正文 |
+| POST | `/{id}/versions/{version}/restore` | 传 `expectedVersion`，恢复旧版本的名称、描述、正文与启用状态，返回新版本 `skill`；版本摘要中 `restoredFrom` 记录来源 |
+
+其他空间的技能和缺失的版本返回 404。重名和过期写入分别返回 409 及 `PERSONAL_SKILL_NAME_CONFLICT`、`PERSONAL_SKILL_VERSION_CONFLICT`。聊天用 `GET /api/chat/commands` 查看可选择的个人技能，结构化选择传 `{"skill":{"name":"personal:<id>"}}`。
+
+通过聊天或团队发起的技能维护复用现有工具事件。`assess_skill_change` 返回候选简介，重答同一条已处理的消息时可返回 `decision: "already_applied"` 和原 `receipt`。`save_personal_skill` 的成功结果含 `action`（`created`、`updated`、`reused`）和 `skill: {id, name, version}`。历史版本可通过上表的版本详情接口读取。
 
 ---
 

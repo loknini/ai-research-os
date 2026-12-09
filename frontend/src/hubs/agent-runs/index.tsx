@@ -1,4 +1,7 @@
 import { apiRequest } from '@/services/api'
+import { saveRunNote, type NoteDelivery } from '@/services/runOutput'
+import { ReturnToChat } from '@/components/chat/return-to-chat'
+import { workspaceDetailHref } from '@/utils/chatLinks'
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useAppStore } from '@/stores/appStore'
 import { Header } from '@/components/layout/header'
@@ -171,13 +174,14 @@ type DetailTab = 'events' | 'approvals' | 'replay'
 function RunHistory() {
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
+  const fromChat = searchParams.get('fromChat')
   const [runs, setRuns] = useState<RunSummary[]>([])
   const [loading, setLoading] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const currentRun = useRef<string | null>(null)
   const approvalRequest = useRef(0)
   const approvalsTabButton = useRef<HTMLButtonElement>(null)
-  const [detail, setDetail] = useState<{ run: RunSummary; events: RunEvent[]; nodes: RunNode[]; pendingApprovals: ApprovalRecord[]; primaryOutput?: unknown } | null>(null)
+  const [detail, setDetail] = useState<{ run: RunSummary; events: RunEvent[]; nodes: RunNode[]; pendingApprovals: ApprovalRecord[]; primaryOutput?: unknown; delivery?: NoteDelivery | null } | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [detailTab, setDetailTab] = useState<DetailTab>('events')
   const [approvals, setApprovals] = useState<ApprovalRecord[]>([])
@@ -222,7 +226,7 @@ function RunHistory() {
       const resp = await apiRequest(`/api/agent/runs/${id}`)
       const data = await resp.json()
       if (data.success && currentRun.current === id) {
-        setDetail({ run: data.run, events: data.events || [], nodes: data.nodes || [], pendingApprovals: data.pendingApprovals || [], primaryOutput: data.primaryOutput })
+        setDetail({ run: data.run, events: data.events || [], nodes: data.nodes || [], pendingApprovals: data.pendingApprovals || [], primaryOutput: data.primaryOutput, delivery: data.delivery })
         return true
       }
     } catch {
@@ -255,11 +259,12 @@ function RunHistory() {
     const runId = searchParams.get('run')
     if (!runId) return
     void openDetail(runId, searchParams.get('tab') === 'approvals' ? 'approvals' : 'events')
+    if (fromChat) return
     const remaining = new URLSearchParams(searchParams)
     remaining.delete('run')
     remaining.delete('tab')
     setSearchParams(remaining, { replace: true })
-  }, [openDetail, searchParams, setSearchParams])
+  }, [openDetail, searchParams, setSearchParams, fromChat])
 
   // 审批历史（全量，含已决策项）
   const loadApprovals = useCallback(async (id: string) => {
@@ -294,6 +299,11 @@ function RunHistory() {
   function closeDetail() {
     currentRun.current = null
     setSelectedId(null)
+    if (fromChat) {
+      const remaining = new URLSearchParams(searchParams)
+      for (const key of ['run', 'tab', 'fromChat']) remaining.delete(key)
+      setSearchParams(remaining, { replace: true })
+    }
   }
 
   // 可重放会话日志（按 phase/round 分组，懒加载）
@@ -356,32 +366,21 @@ function RunHistory() {
     }
   }, [loadRuns])
 
-  // 保存主输出为 AI 笔记（仅 markdown 本体，tags 固定 Agent运行）
   const saveOutputAsNote = useCallback(async () => {
     if (detail?.primaryOutput == null || savingNote) return
     setSavingNote(true)
     try {
-      const parsed = parsePrimaryOutput(detail.primaryOutput)
-      const resp = await apiRequest('/api/notes', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: parsed.title || detail.run.requirement.slice(0, 20) || 'Agent 运行成果',
-          content: parsed.markdown,
-          type: 'summary',
-          tags: ['Agent运行'],
-          aiGenerated: true,
-        }),
-      })
-      const data = await resp.json()
-      if (resp.ok && data.success) toast({ title: '已保存为 AI 笔记', variant: 'success' })
-      else toast({ title: data.message || '保存笔记失败', variant: 'error' })
-    } catch {
-      toast({ title: '保存笔记失败', variant: 'error' })
+      const delivery = await saveRunNote(detail.run.id)
+      if (currentRun.current !== detail.run.id) return
+      setDetail(prev => prev?.run.id === detail.run.id ? { ...prev, delivery } : prev)
+      if (delivery.noteAvailable && delivery.noteId) navigate(workspaceDetailHref('note', delivery.noteId, fromChat))
+      else toast({ title: '原笔记已删除', variant: 'info' })
+    } catch (error) {
+      toast({ title: error instanceof Error ? error.message : '保存笔记失败', variant: 'error' })
     } finally {
       setSavingNote(false)
     }
-  }, [detail, savingNote])
+  }, [detail, savingNote, navigate, fromChat])
 
   return (
     <div className="flex flex-col h-screen">
@@ -481,6 +480,7 @@ function RunHistory() {
                 <p className="text-xs text-muted-foreground mt-0.5">{detail?.run?.id}</p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
+                <ReturnToChat conversationId={fromChat} />
                 <Button
                   variant="outline"
                   size="sm"
@@ -739,9 +739,9 @@ function RunHistory() {
                   >
                     复制
                   </Button>
-                  <Button size="sm" onClick={saveOutputAsNote} disabled={savingNote || detail.primaryOutput == null}>
+                  <Button size="sm" onClick={saveOutputAsNote} disabled={savingNote || detail.primaryOutput == null || detail.run.status !== 'completed' || (detail.delivery?.status === 'saved' && !detail.delivery.noteAvailable)}>
                     {savingNote ? <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" /> : null}
-                    保存为 AI 笔记
+                    {detail.delivery?.status === 'saved' ? detail.delivery.noteAvailable ? '打开笔记' : '笔记已删除' : '保存为 AI 笔记'}
                   </Button>
                 </div>
               </div>

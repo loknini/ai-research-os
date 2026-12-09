@@ -13,7 +13,7 @@ def test_chat_task_handoff_and_replay(app_client, monkeypatch):
     headers = {"X-Space-Key": "routing-workspace"}
     calls = []
 
-    def run_node(node, node_input, space_id, approval_mode):
+    def run_node(node, node_input, space_id, approval_mode, **origin):
         calls.append((node["name"], node_input))
         yield {"type": "complete", "result": {"success": True, "raw_output": "复核记录"}}
 

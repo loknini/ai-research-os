@@ -22,11 +22,15 @@ REQUIRED_TABLES = frozenset(
         "chat_expert_templates",
         "chat_attachments",
         "chat_task_routes",
+        "personal_skills",
+        "personal_skill_versions",
+        "personal_skill_change_receipts",
         "chat_messages",
         "agent_sessions",
         "agent_messages",
         "agent_generated_files",
         "agent_runs",
+        "agent_run_note_deliveries",
         "development_run_steps",
         "development_artifacts",
         "agent_teams",
@@ -58,8 +62,13 @@ REQUIRED_COLUMNS = {
     "chat_expert_templates": {"space_id", "config", "updated_at"},
     "chat_attachments": {"space_id", "conversation_id", "file_name", "page_count"},
     "chat_task_routes": {"space_id", "conversation_id", "message_id", "task_id", "receipt"},
+    "personal_skills": {"space_id", "id", "name_key", "current_version", "created_at"},
+    "personal_skill_versions": {"space_id", "skill_id", "version", "name", "description",
+                                "instructions", "enabled", "created_at", "restored_from"},
+    "personal_skill_change_receipts": {"space_id", "source_key", "request_hash", "outcome", "skill_id", "version"},
     "chat_messages": {"space_id", "parent_id"},
     "agent_runs": {"space_id", "team_id", "run_kind", "lease_owner"},
+    "agent_run_note_deliveries": {"space_id", "run_id", "status", "note_id", "error"},
     "rag_sources": {
         "space_id",
         "embedding_provider",
@@ -96,6 +105,16 @@ async def validate_schema(
         schema_version = int(version_row[0])
     required_tables = set(REQUIRED_TABLES)
     required_columns = dict(REQUIRED_COLUMNS)
+    if schema_version < 13:
+        required_tables.discard("agent_run_note_deliveries")
+        required_columns.pop("agent_run_note_deliveries")
+    if schema_version < 12:
+        required_tables.discard("personal_skill_change_receipts")
+        required_columns.pop("personal_skill_change_receipts")
+    if schema_version < 11:
+        for table in ("personal_skills", "personal_skill_versions"):
+            required_tables.discard(table)
+            required_columns.pop(table)
     if schema_version < 9:
         required_tables.discard("chat_task_routes")
         required_columns.pop("chat_task_routes")

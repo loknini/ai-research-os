@@ -85,14 +85,16 @@ def test_invalid_tool_arguments_skip_execution_and_pair_results(entry, app_clien
 
 def test_chat_catalog_refresh_and_execution_boundary(isolated_runtime, monkeypatch):
     from backend.server import skills_bridge, tool_registry
-    from backend.server.services import chat_tools
     from scripts import chat_agent_stream
 
     tools, _execute = importlib.import_module("backend.server.agents.service")._load_agent_tools()
     agent_names = {tool["function"]["name"] for tool in tools}
     chat_names = {tool["function"]["name"] for tool in chat_agent_stream.get_chat_tools()}
     assert {"run_python", "code_review", "demo_echo"} <= agent_names
-    assert chat_names == chat_tools.CHAT_TOOL_NAMES
+    assert {"get_stats", "create_note", "create_task", "create_project", "web_search", "arxiv_reader",
+            "list_library_papers", "read_library_paper", "search_library_notes", "read_library_note",
+            "list_personal_skills", "read_personal_skill", "assess_skill_change", "save_personal_skill"} <= chat_names
+    assert chat_names.isdisjoint({"run_python", "code_review", "demo_echo"})
 
     monkeypatch.setitem(tool_registry._REGISTRY, "future_tool", tool_registry.ToolSpec(
         name="future_tool", description="新工具", parameters={},

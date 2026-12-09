@@ -108,6 +108,7 @@ def _list_files(ws: Path) -> list:
 
 @register_tool(
     "run_python",
+    display_name="运行 Python", module="研发",
     description=(
         "在独立工作区中执行 Python 代码并返回结果。代码写入 main.py 后以子进程运行，"
         "工作目录即工作区（可直接读写文件、import 同目录模块）。"

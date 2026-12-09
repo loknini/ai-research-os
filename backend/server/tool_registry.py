@@ -38,7 +38,7 @@ import json
 import logging
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # 策略常量
@@ -63,6 +63,16 @@ class ToolSpec:
     handler: Callable[[Dict[str, Any], Optional[str]], Dict[str, Any]]
     policy: str = POLICY_SAFE
     source: str = "builtin"
+    display_name: str = ""
+    module: str = "工作台"
+    surfaces: tuple[str, ...] = ("team",)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.surfaces, (tuple, list)) or not all(
+            surface in ("team", "chat") for surface in self.surfaces
+        ):
+            raise ValueError("surfaces must be a sequence of team/chat entries")
+        self.surfaces = tuple(dict.fromkeys(self.surfaces))
 
 
 # 全局注册表：tool_name -> ToolSpec
@@ -76,6 +86,9 @@ def register_tool(
     parameters: Optional[Dict[str, Any]] = None,
     policy: str = POLICY_SAFE,
     source: str = "builtin",
+    display_name: str = "",
+    module: str = "工作台",
+    surfaces: tuple[str, ...] = ("team",),
 ):
     """装饰器：把处理函数注册为工具。
 
@@ -92,6 +105,9 @@ def register_tool(
             handler=fn,
             policy=policy,
             source=source,
+            display_name=display_name or tool_name,
+            module=module,
+            surfaces=surfaces,
         )
         return fn
 
@@ -132,30 +148,49 @@ def discover_tools() -> int:
     return len(_REGISTRY)
 
 
-def get_tools() -> List[Dict[str, Any]]:
-    """返回 OpenAI function-calling 格式的工具 schema（注册表 + 技能工具）。"""
-    from .skills_bridge import get_skill_tools
+def _capabilities(surface: str | None):
+    """Project both installed skills and registered handlers through the same surface filter."""
+    from .skills_bridge import get_skill_capabilities
 
-    tools: List[Dict[str, Any]] = []
-    for spec in _REGISTRY.values():
-        tools.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": spec.name,
-                    "description": spec.description,
-                    "parameters": spec.parameters,
-                },
-            }
-        )
-    tools.extend(get_skill_tools())
-    return tools
+    catalog = [{
+        "name": spec.name, "displayName": spec.display_name or spec.name,
+        "module": spec.module, "description": spec.description, "parameters": spec.parameters,
+        "policy": spec.policy, "source": spec.source, "surfaces": spec.surfaces,
+    } for spec in _REGISTRY.values()]
+    catalog.extend(get_skill_capabilities())
+    return [item for item in catalog if (surface is None or surface in item["surfaces"])
+            and not (surface == "chat" and item["policy"] == POLICY_DANGEROUS)]
+
+
+def function_schema(capability: dict) -> dict:
+    return {"type": "function", "function": {
+        key: capability[key] for key in ("name", "description", "parameters")
+    }}
+
+
+def get_tools(surface: str | None = None) -> List[Dict[str, Any]]:
+    """OpenAI function schemas. Without a surface, retain the full registry for introspection."""
+    # Chat has no approval channel. A forced approval still permits configuration for
+    # later use, but this tool cannot execute in this turn. Team workers handle approvals.
+    blocked = _approval_overrides().intersection(_REGISTRY) if surface == "chat" else set()
+    return [function_schema(item) for item in _capabilities(surface) if item["name"] not in blocked]
+
+
+def list_tool_capabilities(surface: str) -> list[dict]:
+    """Configuration view: ignore the current expert selection so users can re-enable a tool."""
+    return sorted(({k: v for k, v in item.items() if k != "parameters"}
+                   for item in _capabilities(surface)), key=lambda item: item["name"])
 
 
 def is_skill_tool(name: str) -> bool:
     from .skills_bridge import is_skill_tool as _is_skill
 
     return _is_skill(name)
+
+
+def _approval_overrides() -> set[str]:
+    return {name.strip() for name in os.environ.get("AGENT_REQUIRE_APPROVAL_TOOLS", "").split(",")
+            if name.strip()}
 
 
 def tool_needs_approval(
@@ -167,11 +202,7 @@ def tool_needs_approval(
     本地命令绑定使用部署者配置的入口。
     """
     mode = mode or os.environ.get("AGENT_APPROVAL_MODE", MODE_AUTO)
-    require_override = {
-        t.strip()
-        for t in os.environ.get("AGENT_REQUIRE_APPROVAL_TOOLS", "").split(",")
-        if t.strip()
-    }
+    require_override = _approval_overrides()
 
     if is_skill_tool(name) or not is_registered(name):
         return False, ""
@@ -203,11 +234,7 @@ def execute(
     from .skills_bridge import invoke_skill
 
     mode = mode or os.environ.get("AGENT_APPROVAL_MODE", MODE_AUTO)
-    require_override = {
-        t.strip()
-        for t in os.environ.get("AGENT_REQUIRE_APPROVAL_TOOLS", "").split(",")
-        if t.strip()
-    }
+    require_override = _approval_overrides()
 
     # 技能通过 SkillBridge 读取指令或执行本地绑定。
     if is_skill_tool(name):
@@ -329,6 +356,7 @@ __all__ = [
     "list_specs",
     "discover_tools",
     "get_tools",
+    "list_tool_capabilities",
     "is_skill_tool",
     "tool_needs_approval",
     "execute",

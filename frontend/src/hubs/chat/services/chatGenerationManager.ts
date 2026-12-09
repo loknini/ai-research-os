@@ -1,5 +1,7 @@
+import type { DocumentScope } from './documentScope'
 import type { RagRetrieval } from '@/types/rag'
-import { streamChatCompletion, addMessageAPI, summarizeConversationTitleAPI } from './chatApi'
+import { streamChatCompletion, addMessageAPI } from './chatApi'
+import { ensureConversationTitle, titleSnapshot } from './conversationTitles'
 import { useGenerationStore } from '@/stores/generationStore'
 import { generateId, stripToolCallTrace } from '@/utils'
 import type {
@@ -9,6 +11,7 @@ import type {
   ToolResult,
   RagSource,
   TokenUsage,
+  WorkspaceRefs,
 } from '../types'
 import { addTokenUsage, appendAssistantDelta, stripAssistantLeadingBreaks } from '../messageUtils'
 import { StreamingTextPacer } from '../streamingTextPacer'
@@ -126,7 +129,8 @@ class ChatGenerationManager {
   start(
     messagesForLLM: Message[],
     conversationId: string,
-    rag?: { enabled: boolean; sourceIds?: string[] }
+    rag?: DocumentScope,
+    title = '新对话',
   ): Promise<void> {
     // 锁：同一会话只跑一个。若上次已终态但尚未清理，先清掉再跑。
     if (this.active.has(conversationId)) {
@@ -144,7 +148,7 @@ class ChatGenerationManager {
       conversationId,
       genId,
       status: 'running',
-      phase: explicitSkill ? 'working' : rag?.enabled ? 'retrieving' : 'writing',
+      phase: explicitSkill ? 'working' : 'writing',
       streamingContent: '',
       reasoningSteps: [],
       hadError: false,
@@ -164,20 +168,23 @@ class ChatGenerationManager {
     })
 
     this.notify(conversationId)
-    return this.run(state, messagesForLLM, controller.signal, rag)
+    return this.run(state, messagesForLLM, controller.signal, title, rag)
   }
 
   private async run(
     state: ActiveGeneration,
     messagesForLLM: Message[],
     signal: AbortSignal,
-    rag?: { enabled: boolean; sourceIds?: string[] }
+    title: string,
+    rag?: DocumentScope
   ) {
     const conversationId = state.conversationId
+    const naming = titleSnapshot()
     const toolResults: ToolResult[] = []
     let reasoningRef: ReasoningStep[] = []
     let ragSourcesRef: RagSource[] = []
     let retrievalRef: RagRetrieval | undefined
+    let workspaceRefs: WorkspaceRefs | undefined
     const textPacer = new StreamingTextPacer((chunk) => {
       state.streamingContent = appendAssistantDelta(state.streamingContent, chunk)
       if (state.phase !== 'writing') state.phase = 'writing'
@@ -270,7 +277,7 @@ class ChatGenerationManager {
         },
         () => {
           // 后端 retrieving 首字节：检索阶段确认，立刻刷 UI（此前十几秒无声）
-          if (state.phase !== 'writing') state.phase = 'retrieving'
+          state.phase = 'retrieving'
           this.notify(conversationId)
         },
         (usage) => {
@@ -283,6 +290,7 @@ class ChatGenerationManager {
           this.notify(conversationId)
         },
         conversationId,
+        (references) => { workspaceRefs = references },
       )
 
       // 用户主动取消（目前仅 cancel() 触发）→ 不保存半成品
@@ -322,10 +330,11 @@ class ChatGenerationManager {
           ...(reasoningRef.length > 0 ? { reasoning: reasoningRef } : {}),
           ...(ragSourcesRef.length > 0 ? { ragSources: ragSourcesRef } : {}),
           ...(retrievalRef ? { ragRetrieval: retrievalRef } : {}),
+          ...(workspaceRefs ? { workspaceRefs } : {}),
         },
       }
       // 无 metadata 时不传 undefined，保持后端结构干净
-      if (!reasoningRef.length && !ragSourcesRef.length && !retrievalRef) {
+      if (!reasoningRef.length && !ragSourcesRef.length && !retrievalRef && !workspaceRefs) {
         assistantMessage.metadata = undefined
       }
       if (!await addMessageAPI(conversationId, assistantMessage)) throw new Error('保存回答失败')
@@ -337,13 +346,8 @@ class ChatGenerationManager {
       }
       this.notify(conversationId)
       this.scheduleClear(conversationId)
-      if (!state.hadError && messagesForLLM.filter((message) => message.role === 'user').length === 1) {
-        // 在回答落库、发布完成状态之后提炼标题，不阻塞生成或依赖当前 Hub 是否挂载。
-        void summarizeConversationTitleAPI(conversationId).then((title) => {
-          if (title) window.dispatchEvent(new CustomEvent('chat-title-updated', {
-            detail: { conversationId, title },
-          }))
-        }).catch((error) => console.warn('Conversation title summary failed:', error))
+      if (!state.hadError && cleanAssistantContent.trim()) {
+        void ensureConversationTitle({ id: conversationId, title }, assistantMessage.id, naming)
       }
     } catch (e) {
       textPacer.cancel()

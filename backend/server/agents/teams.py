@@ -10,6 +10,7 @@ from jsonschema import SchemaError
 from jsonschema.validators import validator_for
 
 from .. import db, tool_registry
+from ..services.paper_evidence import read_paper_evidence
 
 _AGENT_RESOURCES = Path(__file__).resolve().parents[2] / "resources" / "agents"
 BUILTIN_TEAMS_DIR = _AGENT_RESOURCES / "teams"
@@ -57,7 +58,7 @@ def list_builtin_role_templates() -> List[Dict[str, Any]]:
 def _available_tool_names() -> set[str]:
     return {
         item.get("function", {}).get("name", "")
-        for item in tool_registry.get_tools()
+        for item in tool_registry.get_tools("team")
         if item.get("function", {}).get("name")
     }
 
@@ -289,6 +290,39 @@ async def list_teams(space_id: str) -> List[Dict[str, Any]]:
     return list_builtin_teams() + await db.database.list_agent_teams(space_id)
 
 
+async def list_role_templates(space_id: str) -> List[Dict[str, Any]]:
+    return list_builtin_role_templates() + await db.database.list_agent_role_templates(space_id)
+
+
+async def get_agent_inventory(space_id: str) -> dict:
+    """Summarize the teams and roles visible in Teams and the live runs shown in Agent activity."""
+    teams = await list_teams(space_id)
+    templates = await list_role_templates(space_id)
+    activity = await db.database.get_agent_activity(space_id, limit=0)
+
+    def catalog(records, *, include_nodes=False):
+        builtin = sum(1 for record in records if record["builtin"])
+        # The model only needs a short roster. Totals always cover the entire space.
+        items = []
+        for record in records[:20]:
+            item = {"name": record["name"][:96], "builtin": record["builtin"]}
+            if include_nodes:
+                nodes = record.get("nodes") or []
+                item["nodeCount"] = len(nodes)
+                item["nodeNames"] = [node["name"][:96] for node in nodes[:6] if node.get("name")]
+            items.append(item)
+        return {"total": len(records), "builtin": builtin, "custom": len(records) - builtin,
+                "items": items, "hasMore": len(records) > len(items)}
+
+    return {
+        "teams": catalog(teams, include_nodes=True),
+        "roleTemplates": catalog(templates),
+        "teamNodeCount": sum(len(team.get("nodes") or []) for team in teams),
+        "runs": {"active": activity["activeCount"], "waitingApproval": activity["waitingCount"]},
+        "links": {"teams": "/teams", "runs": "/agent-runs"},
+    }
+
+
 async def resolve_team(team_id: str, space_id: str) -> Optional[Dict[str, Any]]:
     if team_id.startswith("builtin-"):
         return next((team for team in list_builtin_teams() if team["id"] == team_id), None)
@@ -342,11 +376,14 @@ async def resolve_input_context(context: Optional[Dict[str, Any]], space_id: str
 
     entities: List[Dict[str, Any]] = []
     if kind == "papers":
+        # Share the excerpt budget across papers in a multi-paper request.
+        excerpt_limit = max(1, min(5, 10 // len(entity_ids)))
         for entity_id in entity_ids:
-            paper = await db.database.get_paper_by_id(str(entity_id), space_id)
+            focus = variables.get("reviewFocus")
+            paper, chunk_count = await read_paper_evidence(str(entity_id), space_id, excerpt_limit,
+                                                         focus=focus[:240] if isinstance(focus, str) else "")
             if paper:
-                entities.append({key: paper.get(key) for key in
-                    ("id", "title", "authors", "abstract", "arxivId", "categories", "summary")})
+                entities.append({**paper, "indexedChunkCount": chunk_count})
     elif kind == "notes":
         for entity_id in entity_ids:
             note = await db.database.get_note_by_id(str(entity_id), space_id)
@@ -367,7 +404,9 @@ async def resolve_input_context(context: Optional[Dict[str, Any]], space_id: str
 def build_node_input(requirement: str, context: Dict[str, Any], node: Dict[str, Any],
                      predecessors: Iterable[Tuple[Dict[str, Any], Dict[str, Any]]]) -> str:
     sections = [f"## Original goal\n{requirement}",
-                "## Trusted workspace context\n" + json.dumps(context, ensure_ascii=False, indent=2)]
+                "## Workspace evidence\n引用论文正文片段时给出页码；仅有摘要或已存总结时说明依据。"
+                "evidenceSelection=document_order 表示按文档顺序取样，不能据此断言整篇是否讨论了某个主题。\n"
+                + json.dumps(context, ensure_ascii=False, indent=2)]
     predecessor_list = list(predecessors)
     if predecessor_list:
         sections.append("## Direct predecessor outputs")
@@ -380,17 +419,9 @@ def build_node_input(requirement: str, context: Dict[str, Any], node: Dict[str, 
 
 
 def list_tool_capabilities() -> List[Dict[str, Any]]:
-    specs = {spec.name: spec for spec in tool_registry.list_specs()}
-    result = []
-    for item in tool_registry.get_tools():
-        function = item["function"]
-        spec = specs.get(function["name"])
-        result.append({"name": function["name"], "description": function.get("description", ""),
-                       "source": spec.source if spec else "skill",
-                       "policy": spec.policy if spec else "safe"})
-    return sorted(result, key=lambda value: value["name"])
+    return tool_registry.list_tool_capabilities("team")
 
 
-__all__ = ["TeamValidationError", "build_node_input", "clone_team", "list_builtin_role_templates",
-           "list_teams", "list_tool_capabilities", "resolve_input_context", "resolve_team",
+__all__ = ["TeamValidationError", "build_node_input", "clone_team", "get_agent_inventory", "list_builtin_role_templates",
+           "list_role_templates", "list_teams", "list_tool_capabilities", "resolve_input_context", "resolve_team",
            "unique_team_name", "validate_role_template", "validate_team"]

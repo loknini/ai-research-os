@@ -1,5 +1,11 @@
-import { apiRequest } from '@/services/api'
+import { apiRequest, requestJson } from '@/services/api'
+import type { ToolCapability } from '@/types'
 import type { ExpertConfig, ExpertSnapshot, ExpertTemplate } from '../types'
+
+export async function fetchChatCapabilities(signal?: AbortSignal): Promise<ToolCapability[]> {
+  const { tools } = await requestJson<{ tools: ToolCapability[] }>('/api/chat/capabilities', { signal })
+  return tools
+}
 
 async function request(path: string, method = 'GET', body?: unknown) {
   const response = await apiRequest(`/api/conversations${path}`, {

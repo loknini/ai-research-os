@@ -153,6 +153,9 @@ async def record_chat_task_route(
                 if team_snapshot:
                     await create_agent_run_nodes(run_id, space_id, team["nodes"], transaction=conn)
                 receipt["runId"] = run_id
+                if receipt.get("noteRequested") is True:
+                    await conn.execute("""INSERT INTO agent_run_note_deliveries(space_id, run_id, status)
+                        VALUES (?, ?, 'pending')""", (space_id, run_id))
         await conn.execute("""
             INSERT INTO chat_task_routes(space_id,conversation_id,message_id,task_id,receipt)
             VALUES (?,?,?,?,?) ON CONFLICT(space_id,conversation_id,message_id)

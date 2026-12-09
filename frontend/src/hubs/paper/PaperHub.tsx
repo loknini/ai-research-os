@@ -50,8 +50,17 @@ import PaperFilters from './components/PaperFilters'
 import FetchPapersTab, { type FetchBatchResult } from './components/FetchPapersTab'
 import { TeamContextRunDialog } from '@/components/agent/team-context-run-dialog'
 import { useSearchParams } from 'react-router-dom'
+import { PaperDetail } from './components/PaperDetail'
 
 export default function PaperHub() {
+  const [params] = useSearchParams()
+  const paperId = params.get('paper')
+  const spaceKey = useAppStore(state => state.spaceKey)
+  return paperId ? <PaperDetail key={JSON.stringify([spaceKey, paperId])} id={paperId}
+    fromChat={params.get('fromChat')} /> : <PaperLibrary />
+}
+
+function PaperLibrary() {
   const [searchParams, setSearchParams] = useSearchParams()
   const { papers, updatePaper, deletePaper, isConnected } = useAppStore()
   const { isLoading: isLoadingPapers, ensureLoaded, refresh: refreshPapers } = usePapers()
@@ -567,7 +576,7 @@ export default function PaperHub() {
                     // 的 paper.localPath 守卫是死代码——localPath 为空根本进不来。
                     setPdfPreview({
                       isOpen: true,
-                      url: `/api/papers/${paper.arxivId}/pdf`,
+                      url: `/api/papers/${encodeURIComponent(paper.arxivId)}/pdf`,
                       title: paper.title,
                     })
                   }}

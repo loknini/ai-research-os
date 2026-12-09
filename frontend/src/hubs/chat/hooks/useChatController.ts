@@ -1,7 +1,7 @@
 import type { RagRetrieval } from '@/types/rag'
-import { apiRequest } from '@/services/api'
+import { documentScope, type DocumentScope } from '../services/documentScope'
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useSearchParams } from 'react-router-dom'
 import { useToast } from '@/components/ui/toast'
 import { useConfirmDialog } from '@/components/ui/confirm-dialog'
 import type {
@@ -23,6 +23,7 @@ import {
   summarizeConversationTitleAPI,
 } from '../services/chatApi'
 import { chatGenerationManager } from '../services/chatGenerationManager'
+import { onTitleUpdated, publishTitle, publishTitleIfCurrent, reconcileTitle, repairOpenedTitle, titleSnapshot } from '../services/conversationTitles'
 import { isChatSubmissionPending, useChatSubmission } from './useChatSubmission'
 import type { RouteChoice } from '../services/taskRouting'
 import { useFollowOutput } from './useFollowOutput'
@@ -42,7 +43,6 @@ export function useChatController() {
   const { showToast } = useToast()
   const titleRequestsRef = useRef(new Set<string>())
   const { showConfirm, ConfirmDialogComponent } = useConfirmDialog()
-  const navigate = useNavigate()
   const scrollRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
 
@@ -60,26 +60,24 @@ export function useChatController() {
   const [isLoading, setIsLoading] = useState(true)
 
   const detailRequest = useRef(0)
+  const pendingListTitles = useRef<Map<string, string> | null>(null)
 
-  // 始终指向最新 currentConversation 的 ref（persist 回调里读取，避免闭包拿到旧值）
-  const currentConvRef = useRef<Conversation | null>(null)
-  currentConvRef.current = currentConversation
   const onExpertSaved = useCallback((id: string, snapshot: ExpertSnapshot) => {
     setCurrentConversation((previous) => previous?.id === id
       ? { ...previous, metadata: { ...previous.metadata, expert: snapshot } } : previous)
     setConversations((previous) => previous.map((conversation) => conversation.id === id
       ? { ...conversation, metadata: { ...conversation.metadata, expert: snapshot } } : conversation))
   }, [])
-  // 最近已加载/写回的 RAG 设置；专家或上下文变更不应重置用户选择。
-  const lastRagSync = useRef<{ id: string; signature: string } | null>(null)
 
-  // URL 中的 ?conv=<id>：由「后台完成提醒」的「查看」跳转而来，进入时自动打开对应会话
+  // 论文返回链接和后台完成提醒通过 ?conv=<id> 打开指定会话。
   const [searchParams, setSearchParams] = useSearchParams()
   useEffect(() => {
     const convId = searchParams.get('conv')
-    if (convId && convId !== currentConversationId && conversations.some((c) => c.id === convId)) {
-      setCurrentConversationId(convId)
-      setSearchParams({}, { replace: true }) // 清除参数，避免反复触发
+    if (convId && conversations.some((c) => c.id === convId)) {
+      if (convId !== currentConversationId) setCurrentConversationId(convId)
+      const next = new URLSearchParams(searchParams)
+      next.delete('conv')
+      setSearchParams(next, { replace: true })
     }
   }, [searchParams, conversations, currentConversationId, setSearchParams, setCurrentConversationId])
 
@@ -222,52 +220,16 @@ export function useChatController() {
   const [streamingRagSources, setStreamingRagSources] = useState<RagSource[]>([])
   const [streamingRagRetrieval, setStreamingRagRetrieval] = useState<RagRetrieval | undefined>()
 
-  // 知识增强（原 RAG 文档检索）：按会话持久化（存 conversation.metadata.rag 兼容旧键，显示为“知识增强”）
-  const [ragEnabled, setRagEnabled] = useState(false)
-  const [ragSourceIds, setRagSourceIds] = useState<string[]>([])
-  const [ragSourcesList, setRagSourcesList] = useState<{ id: string; name: string; kind?: string }[]>([])
-  const [ragPickerOpen, setRagPickerOpen] = useState(false)
-
-  // 切换知识增强开关（持久化由 persist effect 自动处理）
-  const toggleRag = useCallback((next: boolean) => {
-    setRagEnabled(next)
-    if (!next) setRagPickerOpen(false)
-  }, [])
-
-  // 知识增强开启时拉取当前空间已索引源列表（无论由用户 toggle 还是会话同步触发）
-  useEffect(() => {
-    if (!ragEnabled) {
-      setRagPickerOpen(false)
-      return
+  const scope = documentScope(currentConversation?.metadata?.rag)
+  const saveScope = async (rag: DocumentScope) => {
+    if (!currentConversationId) return
+    const id = currentConversationId
+    if (!await updateConversationAPI(id, { metadata: { rag } })) throw new Error('保存来源范围失败')
+    if (useAppStore.getState().chatConversationId === id) {
+      detailRequest.current++
+      setCurrentConversation(previous => previous?.id === id ? { ...previous, metadata: { ...previous.metadata, rag } } : previous)
     }
-    let current = true
-    apiRequest('/api/rag/sources')
-      .then((res) => res.json())
-      .then((data) => {
-        if (!current) return
-        const list = (data.sources || []).map((s: any) => ({ id: s.id, name: s.name, kind: s.kind || 'local' }))
-        setRagSourcesList(list)
-        // 迁移旧数据：空数组曾表示“全选”，新逻辑空=零选，自动转为全选显式列表
-        if (list.length > 0) {
-          setRagSourceIds((prev) => (prev.length === 0 ? list.map((s: any) => s.id) : prev))
-        }
-      })
-      .catch(() => {
-        /* 拉取失败不阻断开启 */
-      })
-    return () => { current = false }
-  }, [ragEnabled, currentConversationId])
-
-  // 来源筛选弹层：点击外部关闭
-  useEffect(() => {
-    if (!ragPickerOpen) return
-    const handle = (e: MouseEvent) => {
-      const el = document.getElementById('rag-source-picker')
-      if (el && !el.contains(e.target as Node)) setRagPickerOpen(false)
-    }
-    document.addEventListener('mousedown', handle)
-    return () => document.removeEventListener('mousedown', handle)
-  }, [ragPickerOpen])
+  }
 
   // 上下文圆环展开：点击外部关闭
   useEffect(() => {
@@ -284,8 +246,13 @@ export function useChatController() {
   const loadConversations = useCallback(async () => {
     setIsLoading(true)
     const selected = useAppStore.getState().chatConversationId
+    const before = titleSnapshot()
+    const detailTitles = new Map<string, string>()
+    pendingListTitles.current = detailTitles
     try {
-      const list = await fetchConversations()
+      const rows = await fetchConversations()
+      if (before.spaceKey !== titleSnapshot().spaceKey || pendingListTitles.current !== detailTitles) return
+      const list = rows.map(row => reconcileTitle({ ...row, title: detailTitles.get(row.id) ?? row.title }, before))
       setConversations(list)
       const ACTIVE_TTL = 60 * 60 * 1000
       const savedId = useAppStore.getState().chatConversationId
@@ -310,18 +277,29 @@ export function useChatController() {
       console.error('Failed to load conversations:', error)
       showToast('加载对话列表失败', 'error')
     } finally {
-      setIsLoading(false)
+      if (pendingListTitles.current === detailTitles) {
+        pendingListTitles.current = null
+        setIsLoading(false)
+      }
     }
   }, [setCurrentConversationId, showToast])
 
   // 加载会话详情
-  const loadConversationDetail = useCallback(async (id: string) => {
+  const loadConversationDetail = useCallback(async (id: string, repairTitle = true) => {
     if (useAppStore.getState().chatConversationId !== id) return
     const request = ++detailRequest.current
+    const before = titleSnapshot()
+    const loadingList = pendingListTitles.current
     try {
       const detail = await fetchConversationDetail(id)
-      if (detail && request === detailRequest.current && useAppStore.getState().chatConversationId === id) {
-        setCurrentConversation(detail)
+      if (detail && request === detailRequest.current && useAppStore.getState().chatConversationId === id &&
+          before.spaceKey === titleSnapshot().spaceKey) {
+        const current = reconcileTitle(detail, before)
+        if (loadingList && loadingList === pendingListTitles.current) loadingList.set(id, current.title)
+        setCurrentConversation(current)
+        setConversations(previous => previous.map(item =>
+          item.id === id && item.title !== current.title ? { ...item, title: current.title } : item))
+        if (repairTitle) repairOpenedTitle(current, before)
       }
     } catch (error) {
       console.error('Failed to load conversation detail:', error)
@@ -330,16 +308,11 @@ export function useChatController() {
   }, [showToast])
 
   // 初始加载会话列表
-  useEffect(() => {
-    const onTitleUpdated = (event: Event) => {
-      const { conversationId, title } = (event as CustomEvent<{ conversationId: string; title: string }>).detail
-      setConversations((previous) => previous.map((conversation) =>
-        conversation.id === conversationId ? { ...conversation, title } : conversation))
-      setCurrentConversation((previous) => previous?.id === conversationId ? { ...previous, title } : previous)
-    }
-    window.addEventListener('chat-title-updated', onTitleUpdated)
-    return () => window.removeEventListener('chat-title-updated', onTitleUpdated)
-  }, [])
+  useEffect(() => onTitleUpdated((conversationId, title) => {
+    setConversations(previous => previous.map(conversation =>
+      conversation.id === conversationId ? { ...conversation, title } : conversation))
+    setCurrentConversation(previous => previous?.id === conversationId ? { ...previous, title } : previous)
+  }), [])
 
   useEffect(() => {
     void loadConversations()
@@ -470,7 +443,7 @@ export function useChatController() {
           }
         }
         try {
-          await loadConversationDetail(currentConversationId)
+          await loadConversationDetail(currentConversationId, false)
         } catch (err) {
           console.error('Failed to reload conversation after generation:', err)
         } finally {
@@ -489,19 +462,9 @@ export function useChatController() {
   // 切换会话时，从会话 metadata 恢复 RAG/上下文设置；本地即时估算兜底
   useEffect(() => {
     if (!currentConversation) {
-      lastRagSync.current = null
       contextInfoRef.current = null
       setContextInfo(null)
       return
-    }
-    const ragMeta = currentConversation.metadata?.rag
-    const enabled = ragMeta?.enabled ?? false
-    const sourceIds = ragMeta?.sourceIds ?? []
-    const signature = JSON.stringify({ enabled, sourceIds })
-    if (lastRagSync.current?.id !== currentConversation.id || lastRagSync.current.signature !== signature) {
-      lastRagSync.current = { id: currentConversation.id, signature }
-      setRagEnabled(enabled)
-      setRagSourceIds(sourceIds)
     }
     const ctxMeta = (currentConversation.metadata as any)?.context
     if (ctxMeta?.estimated_tokens) {
@@ -516,25 +479,6 @@ export function useChatController() {
       setContextInfo(fallback)
     }
   }, [currentConversation])
-
-  // RAG 设置变更时持久化到会话 metadata（跳过同步触发的变更以避免循环）
-  useEffect(() => {
-    const convId = useAppStore.getState().chatConversationId
-    if (!convId || currentConvRef.current?.id !== convId || lastRagSync.current?.id !== convId) return
-    const rag = { enabled: ragEnabled, sourceIds: ragSourceIds }
-    const signature = JSON.stringify(rag)
-    if (lastRagSync.current.signature === signature) return
-    lastRagSync.current = { id: convId, signature }
-    // 同步本地会话元数据，后续应用专家快照时继续保留刚选择的来源。
-    setCurrentConversation((previous) => previous?.id === convId
-      ? { ...previous, metadata: { ...previous.metadata, rag } } : previous)
-    // 用户操作触发的变更，写回会话 metadata
-    updateConversationAPI(convId, {
-      metadata: {
-        rag,
-      },
-    })
-  }, [ragEnabled, ragSourceIds])
 
   // 流式上下文只更新界面；生成完成时由上面的 sync 一次持久化后再加载详情。
 
@@ -556,27 +500,7 @@ export function useChatController() {
       if (signal?.aborted || useAppStore.getState().chatConversationId !== previousId) return null
       setCurrentConversationId(created.id)
       setCurrentConversation(created)
-      let initialized = created
-      // 知识增强默认开启：同步等待源列表，确保首条消息即带增强（否则四宫格首发无RAG）
-      try {
-        const res = await apiRequest('/api/rag/sources').then((r) => r.json())
-        const sources = res.sources || []
-        if (signal?.aborted || useAppStore.getState().chatConversationId !== created.id) return null
-        if (sources.length > 0) {
-          const allIds = sources.map((s: any) => s.id)
-          setRagEnabled(true)
-          setRagSourceIds(allIds)
-          const rag = { enabled: true, sourceIds: allIds }
-          detailRequest.current++
-          setCurrentConversation(previous => previous?.id === created.id
-            ? { ...previous, metadata: { ...previous.metadata, rag } } : previous)
-          initialized = { ...created, metadata: { ...created.metadata, rag } }
-          await updateConversationAPI(created.id, { metadata: { rag } })
-        }
-      } catch (_e) {
-        void _e
-      }
-      return initialized
+      return created
     } else {
       showToast('创建对话失败', 'error')
       return null
@@ -619,21 +543,17 @@ export function useChatController() {
   const saveTitle = useCallback(
     async (id: string) => {
       if (editTitle.trim()) {
+        const { spaceKey } = titleSnapshot()
         const success = await updateConversationAPI(id, { title: editTitle.trim() })
         if (success) {
-          setConversations((prev) =>
-            prev.map((c) => (c.id === id ? { ...c, title: editTitle.trim() } : c))
-          )
-          if (currentConversation?.id === id) {
-            setCurrentConversation((prev) => prev ? { ...prev, title: editTitle.trim() } : null)
-          }
+          publishTitle(spaceKey, id, editTitle.trim())
         } else {
           showToast('更新标题失败', 'error')
         }
       }
       setEditingId(null)
     },
-    [editTitle, currentConversation?.id, showToast]
+    [editTitle, showToast]
   )
 
   const applySavedMessages = useCallback((updated: Conversation) => {
@@ -648,8 +568,6 @@ export function useChatController() {
       await submit(createNewConversation, {
         draft: { text: input, skill: selectedSkill, prepareAttachments: attachments.prepare },
         choice: routeChoice,
-        rag: currentConversationId && currentConversation?.id === currentConversationId
-          ? { enabled: ragEnabled, sourceIds: ragSourceIds } : undefined,
         onSaved: updated => {
           applySavedMessages(updated)
           setInput('')
@@ -661,14 +579,13 @@ export function useChatController() {
     } catch (error) {
       showToast(error instanceof Error ? error.message : '发送失败', 'error')
     }
-  }, [input, selectedSkill, routeChoice, attachments, isGenerating, submit, createNewConversation, currentConversationId,
-    currentConversation?.id, ragEnabled, ragSourceIds, applySavedMessages, showToast])
+  }, [input, selectedSkill, routeChoice, attachments, isGenerating, submit, createNewConversation, applySavedMessages, showToast])
 
   const resolveRoute = async (resumeId: string, choice: RouteChoice) => {
     if (isGenerating) return
     try {
       await submit(createNewConversation, {
-        draft: { resumeId }, choice, rag: { enabled: ragEnabled, sourceIds: ragSourceIds }, onSaved: applySavedMessages,
+        draft: { resumeId }, choice, onSaved: applySavedMessages,
       })
     } catch (error) {
       showToast(error instanceof Error ? error.message : '处理任务失败', 'error')
@@ -704,10 +621,10 @@ export function useChatController() {
     setCurrentConversation((prev) => (prev ? { ...prev, messages: messagesForLLM } : null))
 
     // 生成完成后显式用后端最新路径刷新（双保险：即使订阅者已失效也能替换旧回复）
-    const rag = ragEnabled ? { enabled: true, sourceIds: ragSourceIds } : undefined
-    await chatGenerationManager.start(messagesForLLM, currentConversationId, rag)
-    loadConversationDetail(currentConversationId)
-  }, [isGenerating, currentConversationId, currentConversation, ragEnabled, ragSourceIds, loadConversationDetail])
+    const rag = documentScope(currentConversation.metadata?.rag)
+    await chatGenerationManager.start(messagesForLLM, currentConversationId, rag, currentConversation.title)
+    loadConversationDetail(currentConversationId, false)
+  }, [isGenerating, currentConversationId, currentConversation, loadConversationDetail])
 
   // 编辑提问（分叉模式）：创建同级新 user 分支 + 重新回答
   const editMessage = useCallback(async (messageId: string, rawContent: string) => {
@@ -720,7 +637,6 @@ export function useChatController() {
     try {
       await submit(createNewConversation, {
         draft: { text: trimmedContent, edit: target },
-        rag: { enabled: ragEnabled, sourceIds: ragSourceIds },
         onSaved: updated => {
           applySavedMessages(updated)
           setEditingMessageId(null)
@@ -729,14 +645,19 @@ export function useChatController() {
     } catch (error) {
       showToast(error instanceof Error ? error.message : '保存编辑失败', 'error')
     }
-  }, [isGenerating, currentConversationId, currentConversation, submit, createNewConversation, ragEnabled, ragSourceIds, applySavedMessages, showToast])
+  }, [isGenerating, currentConversationId, currentConversation, submit, createNewConversation, applySavedMessages, showToast])
 
   // 切换分支：导航到同一 parent 下的不同兄弟
   const switchBranch = useCallback(async (targetMessageId: string) => {
     if (!currentConversationId || isGenerating || isChatSubmissionPending(currentConversationId)) return
+    const before = titleSnapshot()
+    const request = ++detailRequest.current
     const updated = await switchBranchAPI(currentConversationId, targetMessageId)
-    if (updated && useAppStore.getState().chatConversationId === currentConversationId) {
-      setCurrentConversation(updated)
+    if (updated && request === detailRequest.current && before.spaceKey === titleSnapshot().spaceKey &&
+        useAppStore.getState().chatConversationId === currentConversationId) {
+      const current = reconcileTitle(updated, before)
+      setCurrentConversation(current)
+      repairOpenedTitle(current, before)
     }
   }, [currentConversationId, isGenerating])
 
@@ -766,12 +687,13 @@ export function useChatController() {
   )
 
   const summarizeConversationTitle = useCallback(async (id: string) => {
-    if (titleRequestsRef.current.has(id)) return
-    titleRequestsRef.current.add(id)
+    const before = titleSnapshot()
+    const requestKey = JSON.stringify([before.spaceKey, id])
+    if (titleRequestsRef.current.has(requestKey)) return
+    titleRequestsRef.current.add(requestKey)
     try {
-      const title = await summarizeConversationTitleAPI(id, true)
-      if (title) {
-        window.dispatchEvent(new CustomEvent('chat-title-updated', { detail: { conversationId: id, title } }))
+      const title = await summarizeConversationTitleAPI(id, true, before.spaceKey)
+      if (title && publishTitleIfCurrent(before, id, title)) {
         showToast('对话标题已提炼', 'success')
       } else {
         showToast('会话内容或标题已变化，请重新提炼', 'error')
@@ -779,7 +701,7 @@ export function useChatController() {
     } catch (error) {
       showToast(error instanceof Error ? error.message : '标题提炼失败，请稍后重试', 'error')
     } finally {
-      titleRequestsRef.current.delete(id)
+      titleRequestsRef.current.delete(requestKey)
     }
   }, [showToast])
 
@@ -810,10 +732,9 @@ export function useChatController() {
     drawerOpen, setDrawerOpen, activeMenuId, setActiveMenuId, sidebarWidth,
     isResizingSidebar, startResizeSidebar, resetSidebarWidth, contextInfo, ctxExpanded,
     setCtxExpanded, reasoningSteps, streamPanelOpen, setStreamPanelOpen,
-    streamingRagSources, streamingRagRetrieval, ragEnabled, ragSourceIds, setRagSourceIds, ragSourcesList,
-    ragPickerOpen, setRagPickerOpen, scrollRef, inputRef, toggleRag,
+    streamingRagSources, streamingRagRetrieval, scope, saveScope, scrollRef, inputRef,
     createNewConversation, deleteConversation, startEditTitle, saveTitle, summarizeConversationTitle, sendMessage,
     handleCancel, startEditMessage, regenerate, editMessage, switchBranch, routeChoice, setRouteChoice, resolveRoute,
-    handleKeyDown, copyMessage, branchTip, navigate
+    handleKeyDown, copyMessage, branchTip
   }
 }

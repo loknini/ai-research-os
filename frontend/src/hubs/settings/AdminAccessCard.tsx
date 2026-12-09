@@ -71,7 +71,7 @@ export default function AdminAccessCard({ onVerified }: { onVerified?: () => voi
           <div>
             <CardTitle>系统管理访问</CardTitle>
             <CardDescription>
-              本机免令牌；从其它设备管理设置、备份、SwanLab 或 Skills 时，需要后端 ADMIN_TOKEN
+              从其他设备管理系统设置、备份、SwanLab 或全局技能时，需要后端 ADMIN_TOKEN。本机可直接管理。
             </CardDescription>
           </div>
         </div>

@@ -114,6 +114,83 @@ async def get_chat_routing_message(space_id: str, conversation_id: str, message_
         return await _row_to_message(row) if row else None
 
 
+async def _workspace_ref_history(conn, space_id: str, conversation_id: str, user_message_id: str):
+    """Yield assistant snapshots newest first, using only this saved user's ancestry."""
+    rows = await _fetchall(conn, """
+        WITH RECURSIVE branch(id, parent_id) AS (
+            SELECT m.id, m.parent_id FROM chat_messages m
+            JOIN conversations c ON c.id=m.conversation_id AND c.space_id=m.space_id
+            WHERE m.space_id=:space AND m.conversation_id=:conversation
+                AND m.id=:anchor AND m.role='user'
+            UNION
+            SELECT p.id, p.parent_id FROM branch b JOIN chat_messages p ON p.id=b.parent_id
+            WHERE p.space_id=:space AND p.conversation_id=:conversation
+        )
+        SELECT b.id, b.parent_id,
+            CASE WHEN m.role='assistant' AND instr(m.metadata,'"workspaceRefs"') AND json_valid(m.metadata)
+                 THEN CASE WHEN json_type(m.metadata,'$.workspaceRefs')='object'
+                           THEN json_extract(m.metadata,'$.workspaceRefs') END END AS refs
+        FROM branch b JOIN chat_messages m ON m.id=b.id
+    """, {"space": space_id, "conversation": conversation_id, "anchor": user_message_id})
+    ancestors = {row["id"]: row for row in rows}
+    current = user_message_id
+    while current in ancestors:
+        row = ancestors.pop(current)
+        if row["refs"]:
+            yield _coerce_json_field(row["refs"])
+        current = row["parent_id"]
+
+
+def _stored_ref_id(item):
+    value = item.get("id") if isinstance(item, dict) else None
+    return value if isinstance(value, str) and 0 < len(value) <= 2048 else None
+
+
+async def get_chat_workspace_refs(space_id: str, conversation_id: str, user_message_id: str,
+                                  fields: set[str], limit: int) -> dict:
+    """Return the last visible lists and paper focus, verified in one read transaction."""
+    wanted = set(fields)
+    selected = {}
+    records = {"papers": {}, "notes": {}}
+    async with get_db() as conn:
+        await conn.execute("BEGIN")
+        async for snapshot in _workspace_ref_history(conn, space_id, conversation_id, user_message_id):
+            if "focusPaper" in wanted and (focus := _stored_ref_id(snapshot.get("focusPaper"))):
+                selected["focusPaper"] = focus
+                wanted.remove("focusPaper")
+            for key in ("papers", "notes"):
+                items = snapshot.get(key)
+                if isinstance(items, list):
+                    if key in wanted:
+                        selected[key] = [_stored_ref_id(item) for item in items[:limit]]
+                        wanted.remove(key)
+                    if key == "papers":
+                        wanted.discard("focusPaper")  # A new list supersedes an older detail.
+            if not wanted:
+                break
+
+        paper_ids = list(selected.get("papers", []))
+        if "focusPaper" in selected:
+            paper_ids.append(selected["focusPaper"])
+        note_ids = selected.get("notes", [])
+        if paper_ids or note_ids:
+            rows = await _fetchall(conn, """
+                SELECT 'papers' AS kind, id, substr(title,1,240) AS title FROM papers
+                WHERE space_id=:space AND id IN (SELECT value FROM json_each(:papers))
+                UNION ALL
+                SELECT 'notes', id, substr(title,1,240) FROM notes
+                WHERE space_id=:space AND id IN (SELECT value FROM json_each(:notes))
+            """, {"space": space_id, "papers": json.dumps(paper_ids), "notes": json.dumps(note_ids)})
+            for row in rows:
+                records[row["kind"]][row["id"]] = {"id": row["id"], "title": row["title"]}
+    # Preserve ordinal positions even when records were deleted or are outside this space.
+    result = {key: [records[key].get(item) for item in selected[key]]
+              for key in ("papers", "notes") if key in selected}
+    if "focusPaper" in selected:
+        result["focusPaper"] = records["papers"].get(selected["focusPaper"])
+    return result
+
+
 async def get_message_path(conn: aiosqlite.Connection, conversation_id: str, leaf_id: Optional[str], space_id: str) -> List[Dict[str, Any]]:
     """从 leaf_id 沿 parent_id 链向上遍历到根，返回正序消息列表（根 → 叶）。
 
@@ -239,15 +316,15 @@ async def update_conversation(conversation_id: str, updates: Dict[str, Any], spa
 
 async def update_conversation_title_if_current(
     conversation_id: str, title: str, *, expected_title: str,
-    expected_leaf_id: Optional[str], space_id: str = DEFAULT_SPACE,
+    expected_leaf_id: Optional[str], space_id: str = DEFAULT_SPACE, touch_updated_at: bool = True,
 ) -> bool:
-    """模型调用期间发生重命名、分支切换或新消息时，不覆盖新的会话状态。"""
+    """仅更新匹配的标题与分支；后台补名时保留会话的活动时间。"""
+    updated_at = int(datetime.now().timestamp() * 1000) if touch_updated_at else None
     async with get_db() as conn:
         cursor = await conn.execute(
-            'UPDATE conversations SET title = ?, updated_at = ? '
+            'UPDATE conversations SET title = ?, updated_at = COALESCE(?, updated_at) '
             'WHERE id = ? AND space_id = ? AND title = ? AND current_leaf_id IS ?',
-            (title, int(datetime.now().timestamp() * 1000), conversation_id,
-             space_id, expected_title, expected_leaf_id),
+            (title, updated_at, conversation_id, space_id, expected_title, expected_leaf_id),
         )
         return cursor.rowcount > 0
 
@@ -507,6 +584,7 @@ __all__ = [
     "_decode_chat_content",
     "_row_to_message",
     "get_chat_routing_message",
+    "get_chat_workspace_refs",
     "get_message_path",
     "get_conversation_by_id",
     "insert_conversation",

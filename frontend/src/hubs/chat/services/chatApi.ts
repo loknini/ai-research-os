@@ -1,7 +1,8 @@
+import type { DocumentScope } from './documentScope'
 import type { RagRetrieval } from '@/types/rag'
 import { apiRequest, openEventStream } from '@/services/api'
 import { generateId } from '@/utils'
-import { Conversation, Message, ToolResult, RagSource, TokenUsage } from '../types'
+import type { Conversation, Message, ToolResult, RagSource, TokenUsage, WorkspaceRefs } from '../types'
 import { messageSkill } from '../utils/skillSelection'
 import type { TaskRoute } from './taskRouting'
 
@@ -28,12 +29,13 @@ const streamChatCompletion = async (
   onError?: (error: string) => void,
   onContext?: (ctx: { estimated_tokens: number; limit: number; compressed: boolean }) => void,
   signal?: AbortSignal,
-  rag?: { enabled: boolean; sourceIds?: string[] },
+  rag?: DocumentScope,
   onRagSources?: (sources: RagSource[], mode: string) => void,
   onRetrieving?: () => void,
   onUsage?: (usage: TokenUsage) => void,
   onRagRetrieval?: (retrieval: RagRetrieval) => void,
   conversationId?: string,
+  onWorkspaceRefs?: (references: WorkspaceRefs) => void,
 ): Promise<void> => {
   // 从后端 result payload 中提取可读摘要（优先 error，其次 message，再截断 results）
   const summarizeToolResult = (tool: string, raw: any): string => {
@@ -60,6 +62,10 @@ const streamChatCompletion = async (
       })
 
     const lastUser = [...messages].reverse().find(m => m.role === 'user')
+    const uploads = messages.filter(m => m.role === 'user' && m.metadata?.attachments?.length)
+    const question = typeof lastUser?.content === 'string' ? lastUser.content : ''
+    const relevantUploads = /(?:刚(?:刚)?上传|最后上传|最新上传)|(?:last|most recent) upload/i.test(question)
+      ? uploads.slice(-1) : uploads
 
     const response = await openEventStream('/api/chat/completions/stream', {
       method: 'POST',
@@ -69,15 +75,18 @@ const streamChatCompletion = async (
       body: JSON.stringify({
         messages: apiMessages,
         conversationId,
+        userMessageId: lastUser?.id,
         taskRouted: lastUser?.metadata?.taskRouting?.kind === 'chat' || undefined,
         chatOnly: lastUser?.metadata?.taskRouting?.chatOnly === true || undefined,
-        attachment_ids: [...new Set(messages.filter(message => message.role === 'user')
-          .flatMap(message => (message.metadata?.attachments || []).map((attachment: { id: string }) => attachment.id)))],
+        attachment_ids: [...new Set(relevantUploads
+          .flatMap(message => (message.metadata?.attachments || []).map((attachment: { id: string }) => attachment.id)))].slice(-20),
+        current_attachment_ids: (lastUser?.metadata?.attachments ?? []).map((item: { id: string }) => item.id),
         skill: (() => {
           const selected = messageSkill(lastUser)
           return selected ? { name: selected.name } : undefined
         })(),
         rag_enabled: rag?.enabled ?? false,
+        rag_auto: true,
         rag_source_ids: rag?.sourceIds ?? null,
       }),
       signal,
@@ -161,6 +170,11 @@ const streamChatCompletion = async (
                   limit: parsed.limit,
                   compressed: !!parsed.compressed,
                 })
+              }
+              break
+            case 'workspace_refs':
+              if (parsed.references && typeof parsed.references === 'object') {
+                onWorkspaceRefs?.(parsed.references)
               }
               break
             case 'rag_retrieval':
@@ -282,15 +296,17 @@ const updateConversationAPI = async (id: string, updates: Partial<Conversation>)
   return data.success
 }
 
-const summarizeConversationTitleAPI = async (id: string, force = false): Promise<string | null> => {
-  const response = await fetchWithTimeout(`/api/conversations/${id}/summarize-title`, {
+const summarizeConversationTitleAPI = async (id: string, force = false, spaceKey?: string): Promise<string | null> => {
+  const response = await apiRequest(`/api/conversations/${encodeURIComponent(id)}/summarize-title`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    spaceKey,
+    timeoutMs: 40_000,
     body: JSON.stringify({ force }),
   })
   const data = await response.json()
   if (!data.success) throw new Error(data.message || '暂时无法提炼标题')
-  return data.success && data.applied && typeof data.title === 'string' ? data.title : null
+  if (force && !data.applied) return null
+  return typeof data.title === 'string' && data.title !== '新对话' ? data.title : null
 }
 
 const deleteConversationAPI = async (id: string): Promise<boolean> => {

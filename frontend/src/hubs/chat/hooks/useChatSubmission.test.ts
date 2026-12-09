@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { submitChatMessage } from './useChatSubmission'
-import { addMessageAPI } from '../services/chatApi'
+import { addMessageAPI, summarizeConversationTitleAPI } from '../services/chatApi'
 import { chatGenerationManager } from '../services/chatGenerationManager'
 import { routeMessage } from '../services/taskRouting'
 import type { ChatAttachment, ChatContentPart, Conversation, Message } from '../types'
 
-vi.mock('../services/chatApi', () => ({ addMessageAPI: vi.fn() }))
+vi.mock('../services/chatApi', () => ({ addMessageAPI: vi.fn(), summarizeConversationTitleAPI: vi.fn() }))
 vi.mock('../services/taskRouting', async importOriginal => ({
   ...await importOriginal<typeof import('../services/taskRouting')>(), routeMessage: vi.fn(),
 }))
@@ -29,6 +29,27 @@ const withoutRag = { enabled: false, sourceIds: [] }
 afterEach(() => vi.resetAllMocks())
 
 describe('共享消息提交', () => {
+  it.each([undefined, { enabled: true, sourceIds: ['papers'] }, { enabled: true, sourceIds: [] }])(
+    '会话的索引来源范围不会跳过委托识别', async rag => {
+      vi.mocked(addMessageAPI).mockResolvedValue(true)
+      vi.mocked(routeMessage).mockResolvedValue({ kind: 'new', runId: 'review', taskId: 'task', message: '已派发' })
+      await submitChatMessage({ ...conversation, metadata: { rag } }, {
+        draft: { ...plain, text: '把第二篇论文交给团队研读' }, onSaved: vi.fn(),
+      }, new AbortController().signal)
+      expect(routeMessage).toHaveBeenCalledOnce()
+      expect(chatGenerationManager.start).not.toHaveBeenCalled()
+    },
+  )
+  it('在任务回执落库后为占位会话提炼标题', async () => {
+    vi.mocked(addMessageAPI).mockResolvedValue(true)
+    vi.mocked(routeMessage).mockResolvedValue({ kind: 'existing', taskId: 't', message: '已关联' })
+    vi.mocked(summarizeConversationTitleAPI).mockResolvedValue(null)
+    await submitChatMessage({ ...conversation, title: '新对话' }, {
+      draft: plain, rag: withoutRag, onSaved: vi.fn(),
+    }, new AbortController().signal)
+    expect(summarizeConversationTitleAPI).toHaveBeenCalledWith(conversation.id, false, '')
+    expect(chatGenerationManager.start).not.toHaveBeenCalled()
+  })
   it('只路由已写入的消息，任务回执不启动聊天工具', async () => {
     vi.mocked(addMessageAPI).mockResolvedValue(true)
     const routing = { kind: 'new' as const, message: '已派发', taskId: 'task', runId: 'run' }
@@ -92,7 +113,7 @@ describe('共享消息提交', () => {
       metadata: { skill: draft.skill, attachments: [pdf] },
     })
     expect(onSaved).toHaveBeenCalledWith({ ...conversation, messages: [...conversation.messages, saved], currentLeafId: saved.id })
-    expect(chatGenerationManager.start).toHaveBeenCalledWith([...conversation.messages, saved], conversation.id, conversation.metadata?.rag)
+    expect(chatGenerationManager.start).toHaveBeenCalledWith([...conversation.messages, saved], conversation.id, conversation.metadata?.rag, conversation.title)
   })
 
   it('编辑在同一父节点创建分支，保留原图、技能和附件', async () => {
@@ -103,7 +124,7 @@ describe('共享消息提交', () => {
     await submitChatMessage({ ...conversation, messages }, { draft: { edit: original, text: 'edited' }, onSaved: vi.fn() }, new AbortController().signal)
     const saved = vi.mocked(addMessageAPI).mock.calls[0][1]
     expect(saved).toMatchObject({ parentId: 'system', metadata: original.metadata, content: [{ type: 'text', text: 'edited' }, image] })
-    expect(chatGenerationManager.start).toHaveBeenCalledWith([messages[0], saved], conversation.id, conversation.metadata?.rag)
+    expect(chatGenerationManager.start).toHaveBeenCalledWith([messages[0], saved], conversation.id, conversation.metadata?.rag, conversation.title)
   })
 
   it('附件准备时停止会阻止写入', async () => {
@@ -117,7 +138,7 @@ describe('共享消息提交', () => {
     expect(chatGenerationManager.start).not.toHaveBeenCalled()
   })
 
-  it('完整聊天刚关闭知识增强时，即使会话详情仍是开启也按当前开关生成', async () => {
+  it('完整聊天清空文档范围时，按当前选择生成', async () => {
     vi.mocked(addMessageAPI).mockResolvedValue(true)
     await submitChatMessage(conversation, {
       draft, onSaved: vi.fn(), rag: { enabled: false, sourceIds: [] },

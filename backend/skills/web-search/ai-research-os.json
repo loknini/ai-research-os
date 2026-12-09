@@ -1,5 +1,7 @@
 {
   "toolName": "web_search",
+  "displayName": "联网搜索",
+  "surfaces": ["chat", "team"],
   "command": [
     "python",
     "-X",

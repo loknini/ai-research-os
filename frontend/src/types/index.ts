@@ -276,3 +276,13 @@ export interface CronRunHistory {
   finishedAt: number
   durationMs: number
 }
+
+export interface ToolCapability {
+  name: string
+  displayName: string
+  module: string
+  description: string
+  source: string
+  policy: 'safe' | 'sensitive' | 'dangerous'
+  surfaces: ('team' | 'chat')[]
+}

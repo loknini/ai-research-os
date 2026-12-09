@@ -7,6 +7,7 @@ export interface RouteChoice {
   projectId?: string
   dispatch?: boolean
   teamId?: string
+  paperId?: string
 }
 
 export interface TaskRoute {
@@ -18,12 +19,18 @@ export interface TaskRoute {
   projectId?: string
   projectName?: string
   runId?: string
+  teamReason?: string
+  reviewFocus?: string
+  noteRequested?: boolean
+  papers?: { id: string; title: string }[]
+  clarificationType?: 'paper'
+  paperCandidates?: { id: string; title: string }[]
   candidates?: { id: string; title: string; projectId?: string; projectName?: string }[]
   projectCandidates?: { id: string; name: string }[]
 }
 
-export function hasDedicatedChatContext(message: Message, ragEnabled?: boolean) {
-  return !!(ragEnabled || message.metadata?.skill ||
+export function hasDedicatedChatContext(message: Message) {
+  return !!(message.metadata?.skill ||
     (typeof message.content === 'string' && message.content.trimStart().startsWith('/')) ||
     message.metadata?.attachments?.length || Array.isArray(message.content))
 }

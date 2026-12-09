@@ -1,5 +1,7 @@
 {
   "toolName": "arxiv_reader",
+  "displayName": "arXiv 论文检索",
+  "surfaces": ["chat", "team"],
   "command": [
     "python",
     "-X",

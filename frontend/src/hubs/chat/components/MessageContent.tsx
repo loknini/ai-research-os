@@ -10,12 +10,15 @@ import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism'
 import { cn } from '@/utils'
 import type { RagSource } from '../types'
 import { normalizeMathDelimiters, remarkCitations } from '../utils/messageMarkdown'
+import { ChatLink } from './ChatLink'
 
 interface MessageContentProps {
   content: string
   deferCodeHighlight?: boolean
   citationSources?: RagSource[]
   onCitationClick?: (rank: number) => void
+  conversationId?: string
+  onOpenReference?: () => void
 }
 
 // 渲染消息内容（支持 Markdown + RAG 引用角标）
@@ -24,6 +27,8 @@ const MessageContent = ({
   deferCodeHighlight = false,
   citationSources,
   onCitationClick,
+  conversationId,
+  onOpenReference,
 }: MessageContentProps) => {
   const processed = normalizeMathDelimiters(content)
 
@@ -153,16 +158,8 @@ const MessageContent = ({
               </sup>
             )
           }
-          return (
-            <a
-              href={href}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-primary underline underline-offset-2 hover:opacity-80"
-            >
-              {children}
-            </a>
-          )
+          return <ChatLink href={href} conversationId={conversationId} onOpenReference={onOpenReference}
+            className="text-primary underline underline-offset-2 hover:opacity-80">{children}</ChatLink>
         },
       }}
     >

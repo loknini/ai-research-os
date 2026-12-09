@@ -2,14 +2,22 @@ import { BookOpen } from 'lucide-react'
 import { cn } from '@/utils'
 import { RagSource } from '../types'
 import { RagProvenance, RagOriginalButton } from '@/components/RagProvenance'
+import { ChatLink } from './ChatLink'
 
-export function RagCitations({ sources, openRank, onOpenRank }: { sources: RagSource[]; openRank: number | null; onOpenRank: (rank: number | null) => void }) {
+export function RagCitations({ sources, openRank, onOpenRank, conversationId, onOpenReference }: {
+  sources: RagSource[]
+  openRank: number | null
+  onOpenRank: (rank: number | null) => void
+  conversationId?: string
+  onOpenReference?: () => void
+}) {
   if (!sources.length) return null
+  const documentCount = new Set(sources.map(s => s.attachmentId || s.docId || s.url || s.filePath || s.fileName)).size
   return (
     <div id="rag-citations" className="mt-3 rounded-xl border border-border/60 bg-muted/30 p-3">
       <div className="flex items-center gap-2 text-xs text-muted-foreground mb-2">
         <BookOpen className="w-3.5 h-3.5" />
-        <span>引用来源（{sources.length}）</span>
+        <span>引用了 {documentCount} 份资料，共 {sources.length} 个片段</span>
         <span className="text-[10px] text-muted-foreground/70">点击角标或卡片展开片段</span>
       </div>
       <div className="space-y-1.5">
@@ -30,15 +38,11 @@ export function RagCitations({ sources, openRank, onOpenRank }: { sources: RagSo
                 <span className="text-[10px] text-muted-foreground whitespace-nowrap flex-shrink-0">{pageLabel}</span>
               </button>
               {s.url && (
-                <a
-                  href={s.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  onClick={(e) => e.stopPropagation()}
+                <ChatLink href={s.url} conversationId={conversationId} onOpenReference={onOpenReference}
                   className="mt-1 block truncate text-[10px] text-primary/80 hover:underline"
                 >
                   {s.url}
-                </a>
+                </ChatLink>
               )}
               {open && <div className="mt-2 space-y-2">
                 <RagProvenance provenance={s.provenance} />

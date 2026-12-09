@@ -10,6 +10,7 @@ import uuid
 from typing import Any, Dict, Generator, List, Optional, Tuple
 
 from .. import db
+from ..services.skill_tool_context import source_key
 from . import service as agent_service
 from . import teams as agent_teams
 
@@ -197,7 +198,8 @@ async def _execute_legacy(run_id: str, space_id: str, requirement: str,
         })
         last = await _drive_generator(
             run_id, space_id, key,
-            agent_service.run_role(key, current_input, space_id=space_id))
+            agent_service.run_role(key, current_input, space_id=space_id, user_request=requirement,
+                                   origin_key=source_key("agent", run_id, key)))
         if await _is_cancelled(run_id, space_id):
             await _finish_cancelled(run_id, space_id)
             return
@@ -249,7 +251,8 @@ async def _execute_dag(run_id: str, space_id: str, requirement: str,
             last = await _drive_generator(
                 run_id, space_id, node_id,
                 agent_service.run_node(
-                    node, node_input, space_id, team.get("approvalMode", "manual")),
+                    node, node_input, space_id, team.get("approvalMode", "manual"),
+                    user_request=requirement, origin_key=source_key("agent", run_id, node_id)),
                 node_id=node_id)
             if await _is_cancelled(run_id, space_id):
                 await db.database.update_agent_run_node(

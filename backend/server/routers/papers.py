@@ -162,6 +162,14 @@ async def batch_import_papers(req: BatchImportPapersRequest, space_id: str = Dep
         raise APIError(str(exc), code="BATCH_IMPORT_FAILED")
 
 
+@router.get("/record")
+async def get_paper(paper_id: str = Query(alias="paperId"), space_id: str = Depends(get_space_id)):
+    paper = await db.database.get_paper_by_id(paper_id, space_id=space_id)
+    if paper is None:
+        raise APIError("论文不存在", code="NOT_FOUND", status_code=404)
+    return {"success": True, "paper": paper}
+
+
 @router.delete("/{paper_id}")
 async def delete_paper(paper_id: str, space_id: str = Depends(get_space_id)):
     try:

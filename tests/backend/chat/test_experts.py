@@ -21,6 +21,48 @@ def metadata(client, cid):
     return client.get(f"{BASE}/{cid}", headers=HEADERS).json()["conversation"]["metadata"]
 
 
+def test_configurable_capabilities_and_per_turn_permissions(app_client, monkeypatch):
+    from backend.server import tool_registry
+    from backend.server.services.chat_tools import scoped_chat_tools, execute_chat_tool
+
+    # One declaration supplies the schema for the model and both editors' catalogs.
+    name = "test_chat_capability"
+    monkeypatch.setitem(tool_registry._REGISTRY, name, tool_registry.ToolSpec(
+        name=name, description="查询当前空间", parameters={"type": "object", "properties": {}},
+        handler=lambda params, space_id: {"success": True, "space": space_id},
+        display_name="示例查询", module="工作台", surfaces=("chat",),
+    ))
+    endpoint = "/api/chat/capabilities"
+    assert app_client.get(endpoint).status_code == 400
+    entries = {item["name"]: item for item in app_client.get(endpoint, headers=HEADERS).json()["tools"]}
+    assert entries[name] == {"name": name, "displayName": "示例查询", "description": "查询当前空间",
+                             "module": "工作台", "surfaces": ["chat"], "source": "builtin", "policy": "safe"}
+    assert "run_python" not in entries
+    assert "parameters" not in entries["web_search"] and entries["web_search"]["displayName"] == "联网搜索"
+    assert name not in {item["name"] for item in app_client.get("/api/agent/tools", headers=HEADERS).json()["tools"]}
+    assert name not in {item["function"]["name"] for item in tool_registry.get_tools("team")}
+
+    cid = create_conversation(app_client)["id"]
+    path = f"{BASE}/{cid}/expert"
+    assert app_client.put(path, headers=HEADERS, json={"config": {"toolNames": []}}).is_success
+    assert scoped_chat_tools([])[0] == []
+    assert name in {item["name"] for item in app_client.get(endpoint, headers=HEADERS).json()["tools"]}
+    assert app_client.put(path, headers=HEADERS, json={"config": {"toolNames": [name]}}).is_success
+    assert [item["function"]["name"] for item in scoped_chat_tools([name])[0]] == [name]
+    assert execute_chat_tool(name, {}, space_id="qa-experts") == {"success": True, "space": "qa-experts"}
+    monkeypatch.setenv("AGENT_REQUIRE_APPROVAL_TOOLS", name)
+    assert scoped_chat_tools([name])[0] == []
+    assert execute_chat_tool(name, {}, space_id="qa-experts")["blocked"]
+
+
+@pytest.mark.parametrize("surfaces", ["team-chat", ("research-chat",)])
+def test_invalid_tool_surfaces_are_rejected(surfaces):
+    from backend.server.tool_registry import ToolSpec
+
+    with pytest.raises(ValueError, match="surfaces"):
+        ToolSpec(name="invalid", description="", parameters={}, handler=lambda *_: {}, surfaces=surfaces)
+
+
 def test_templates_are_copied_and_space_scoped(app_client):
     templates = app_client.get(f"{BASE}/expert-templates", headers=HEADERS).json()["templates"]
     assert len(templates) == 4 and all(item["builtin"] for item in templates)

@@ -2,6 +2,7 @@ import { apiRequest } from '@/services/api'
 
 export interface ChatCommand {
   name: string
+  toolName?: string
   command: string
   title: string
   description: string

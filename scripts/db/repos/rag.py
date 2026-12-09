@@ -440,7 +440,8 @@ async def get_rag_document_page(space_id: str, source_id: Optional[str] = None,
 
 async def get_rag_document_chunks(doc_id: str, space_id: str, *,
                                    limit: int = 10, offset: int = 0,
-                                   building: bool = False) -> Optional[Dict[str, Any]]:
+                                   building: bool = False,
+                                   preferred_ids: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
     """Preview text and embedding presence without transferring vector JSON."""
     limit, offset = max(1, min(limit, 100)), max(0, offset)
     async with get_db() as conn:
@@ -456,11 +457,16 @@ async def get_rag_document_chunks(doc_id: str, space_id: str, *,
         counts = await _fetchone(conn,
             "SELECT COUNT(*) AS n, COALESCE(SUM(embedding IS NOT NULL), 0) AS embedded "
             "FROM rag_chunks" + where, params)
+        ranked_ids = list(dict.fromkeys(preferred_ids or []))[:limit]
+        order = "chunk_index, id"
+        if ranked_ids:
+            ranks = " ".join(f"WHEN ? THEN {i}" for i in range(len(ranked_ids)))
+            order = f"CASE id {ranks} ELSE {len(ranked_ids)} END, " + order
         rows = await _fetchall(conn,
             "SELECT id, chunk_index, content, page_start, page_end, char_start, char_end, "
             "token_count, embedding IS NOT NULL AS embedded, embedding_profile_id, provenance "
-            "FROM rag_chunks" + where + " ORDER BY chunk_index, id LIMIT ? OFFSET ?",
-            [*params, limit, offset])
+            "FROM rag_chunks" + where + " ORDER BY " + order + " LIMIT ? OFFSET ?",
+            [*params, *ranked_ids, limit, offset])
     chunks = [{"id": r["id"], "chunkIndex": r["chunk_index"], "content": r["content"],
                "pageStart": r["page_start"], "pageEnd": r["page_end"],
                "charStart": r["char_start"], "charEnd": r["char_end"],
@@ -1268,7 +1274,7 @@ def _compile_fts_query(query: str) -> str:
 
 
 async def fts_search_chunk_ids(space_id: str, query: str, limit: int = 50,
-                               source_ids: Optional[List[str]] = None) -> List[str]:
+                               source_ids: Optional[List[str]] = None, *, doc_id: Optional[str] = None) -> List[str]:
     """FTS5 BM25 粗排：返回命中的 chunk_id 列表（按 bm25 排序）。无 FTS5 返回 [] 由调用方回退。"""
     query = (query or "").strip()
     if not query:
@@ -1293,6 +1299,9 @@ async def fts_search_chunk_ids(space_id: str, query: str, limit: int = 50,
                 placeholders = ",".join("?" for _ in source_ids)
                 source_sql = f" AND c.source_id IN ({placeholders})"
                 params.extend(source_ids)
+            if doc_id is not None:
+                source_sql += " AND c.doc_id = ?"
+                params.append(doc_id)
             params.append(limit)
             rows = await _fetchall(
                 conn,

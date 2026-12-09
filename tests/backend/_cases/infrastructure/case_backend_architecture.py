@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import json
 from pathlib import Path
 
 from tests.backend._cases import PROJECT_ROOT as ROOT
@@ -45,7 +46,8 @@ def main() -> int:
 
     routers_module = importlib.import_module("backend.server.routers")
     routers = routers_module.routers
-    check("路由聚合数量保持稳定", len(routers) == 22)
+    metadata = json.loads((ROOT / "docs" / "_meta.json").read_text(encoding="utf-8"))
+    check("已注册路由数量与项目元数据一致", len(routers) == metadata["routers"])
     check("路由对象没有重复注册", len({id(router) for router in routers}) == len(routers))
 
     retired_modules = (

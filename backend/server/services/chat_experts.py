@@ -5,7 +5,7 @@ import time
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
-from .chat_tools import CHAT_TOOL_NAMES, get_chat_tools
+from ..tool_registry import list_tool_capabilities
 
 
 class ExpertConfig(BaseModel):
@@ -24,10 +24,9 @@ class ExpertConfig(BaseModel):
             # Stored selectors can outlive an installation. Actual permissions are
             # always intersected with the live catalog when serving a conversation.
             stored = info.context and info.context.get("stored")
-            extra = set(names) - CHAT_TOOL_NAMES
-            if extra and not stored:
-                available = {tool["function"]["name"] for tool in get_chat_tools()}
-                if extra - available:
+            if not stored:
+                available = {tool["name"] for tool in list_tool_capabilities("chat")}
+                if set(names) - available:
                     raise ValueError("专家工具只能选择普通 Chat 支持的工具")
             return sorted(set(names))
         return None

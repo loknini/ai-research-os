@@ -3,6 +3,8 @@ import { Document, Page, pdfjs } from 'react-pdf'
 import { Button } from './button'
 import { ZoomIn, ZoomOut, Download, X } from 'lucide-react'
 import { cn } from '@/utils'
+import { downloadBlob } from '@/services/api'
+import { useAppStore } from '@/stores/appStore'
 // ─── react-pdf 10.x 必须显式导入这两个 CSS ────────────────────────────────
 // 不导入的话控制台会刷屏：`TextLayer styles not found` + `AnnotationLayer styles not found`
 // 因为 react-pdf 把 TextLayer 的样式从 inline style 拆到 CSS 文件里。
@@ -237,6 +239,7 @@ interface PDFPreviewDialogProps {
 }
 
 export function PDFPreviewDialog({ isOpen, url, title, onClose }: PDFPreviewDialogProps) {
+  const spaceKey = useAppStore(state => state.spaceKey)
   if (!isOpen) return null
 
   return (
@@ -251,9 +254,31 @@ export function PDFPreviewDialog({ isOpen, url, title, onClose }: PDFPreviewDial
           </div>
         )}
         <div className="flex-1 min-h-0">
-          <PDFViewer url={url} onClose={onClose} />
+          <PaperPdfDocument key={JSON.stringify([spaceKey, url])} url={url} onClose={onClose} />
         </div>
       </div>
     </div>
   )
+}
+
+function PaperPdfDocument({ url, onClose }: { url: string; onClose: () => void }) {
+  const [blobUrl, setBlobUrl] = useState('')
+  const [error, setError] = useState('')
+  useEffect(() => {
+    const controller = new AbortController()
+    let objectUrl: string | undefined
+    downloadBlob(url, { signal: controller.signal }).then(({ blob }) => {
+      if (controller.signal.aborted) return
+      objectUrl = URL.createObjectURL(blob)
+      setBlobUrl(objectUrl)
+    }).catch(() => {
+      if (!controller.signal.aborted) setError('无法读取这篇论文的 PDF，请关闭后重试。')
+    })
+    return () => {
+      controller.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [url])
+  return blobUrl ? <PDFViewer url={blobUrl} onClose={onClose} /> :
+    <p role="status" className="p-4 text-sm">{error || '正在读取原文 PDF…'}</p>
 }

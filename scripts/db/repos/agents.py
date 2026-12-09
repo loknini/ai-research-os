@@ -473,6 +473,9 @@ async def finish_agent_run(run_id: str, space_id: str, status: str,
         if cur.rowcount <= 0:
             return False
         event_type = event.get('type') or status
+        if status == "failed":
+            await conn.execute("""DELETE FROM agent_run_note_deliveries
+                WHERE run_id=? AND space_id=? AND status='pending'""", (run_id, space_id))
         await conn.execute('''
             INSERT INTO agent_run_events (run_id, space_id, type, data, created_at)
             VALUES (?, ?, ?, ?, ?)
@@ -524,6 +527,8 @@ async def cancel_agent_run(run_id: str, space_id: str = DEFAULT_SPACE) -> bool:
         if cur.rowcount <= 0:
             return False
         event = {"type": "run_cancelled", "message": "Run cancelled"}
+        await conn.execute("""DELETE FROM agent_run_note_deliveries
+            WHERE run_id=? AND space_id=? AND status='pending'""", (run_id, space_id))
         await conn.execute('''
             INSERT INTO agent_run_events (run_id, space_id, type, data, created_at)
             VALUES (?, ?, 'run_cancelled', ?, ?)

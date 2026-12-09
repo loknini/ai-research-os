@@ -1,6 +1,6 @@
 {
   "version": "0.5.0",
-  "tables": 41,
+  "tables": 45,
   "tableList": [
     "papers",
     "cron_jobs",
@@ -42,10 +42,14 @@
     "rag_faiss_changes",
     "chat_expert_templates",
     "chat_attachments",
-    "chat_task_routes"
+    "chat_task_routes",
+    "personal_skills",
+    "personal_skill_versions",
+    "personal_skill_change_receipts",
+    "agent_run_note_deliveries"
   ],
   "spaceTables": 31,
-  "routers": 22,
+  "routers": 23,
   "routerList": [
     "agent",
     "backup",
@@ -61,6 +65,7 @@
     "notes",
     "obsidian",
     "papers",
+    "personal_skills",
     "projects",
     "rag",
     "search",
@@ -82,6 +87,9 @@
     "scripts/db/migrations/v0008_chat_attachments.py",
     "scripts/db/migrations/v0009_chat_task_routes.py",
     "scripts/db/migrations/v0010_chat_task_route_runs.py",
+    "scripts/db/migrations/v0011_personal_skills.py",
+    "scripts/db/migrations/v0012_personal_skill_change_receipts.py",
+    "scripts/db/migrations/v0013_agent_run_note_deliveries.py",
     "scripts/db/core.py",
     "backend/server/routers/__init__.py",
     "frontend/src/App.tsx",

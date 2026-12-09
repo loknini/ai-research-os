@@ -34,6 +34,7 @@ interface SkillInfo {
 
 export default function SkillManager() {
   const [skills, setSkills] = useState<SkillInfo[]>([])
+  const [adminRequired, setAdminRequired] = useState(false)
   const [sourceFilter, setSourceFilter] = useState('all')
   const [loading, setLoading] = useState(false)
   const [toggling, setToggling] = useState<string | null>(null)
@@ -47,6 +48,11 @@ export default function SkillManager() {
     setLoading(true)
     try {
       const resp = await apiRequest('/api/skills')
+      setAdminRequired(resp.status === 403)
+      if (resp.status === 403) {
+        setSkills([])
+        return
+      }
       const data = await resp.json()
       if (data.success && Array.isArray(data.skills)) {
         setSkills(data.skills)
@@ -152,6 +158,16 @@ export default function SkillManager() {
     }
   }
 
+  if (adminRequired) return (
+    <Card>
+      <CardHeader>
+        <CardTitle>全局技能</CardTitle>
+        <CardDescription>从其他设备管理后端已安装的技能，需要先验证系统管理令牌。</CardDescription>
+      </CardHeader>
+      <CardContent><Button size="sm" variant="outline" disabled={loading} onClick={loadSkills}>重新读取全局技能</Button></CardContent>
+    </Card>
+  )
+
   return (
     <Card>
       <CardHeader>
@@ -160,7 +176,7 @@ export default function SkillManager() {
             <Puzzle className="w-5 h-5 text-purple-500" />
           </div>
           <div className="flex-1">
-            <CardTitle>技能管理 (Skills)</CardTitle>
+            <CardTitle>全局技能</CardTitle>
             <CardDescription>
               自动发现后端所在电脑的技能。启用外部技能后，此部署的聊天和专家团队可以使用其指引。
             </CardDescription>

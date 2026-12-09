@@ -1,4 +1,4 @@
-import { BookOpen, Edit3, Sparkles, Trash2 } from 'lucide-react'
+import { Edit3, Sparkles, Trash2 } from 'lucide-react'
 import { ChatSidebar } from './components/ChatSidebar'
 import { ChatHeader } from './components/ChatHeader'
 import { ChatMessageList } from './components/ChatMessageList'
@@ -16,11 +16,10 @@ export default function ChatHub() {
     drawerOpen, setDrawerOpen, activeMenuId, setActiveMenuId, sidebarWidth,
     isResizingSidebar, startResizeSidebar, resetSidebarWidth, contextInfo, ctxExpanded,
     setCtxExpanded, reasoningSteps, streamPanelOpen, setStreamPanelOpen,
-    streamingRagSources, ragEnabled, ragSourceIds, setRagSourceIds, ragSourcesList,
-    ragPickerOpen, setRagPickerOpen, scrollRef, inputRef, toggleRag,
+    streamingRagSources, scope, saveScope, scrollRef, inputRef,
     createNewConversation, deleteConversation, startEditTitle, saveTitle, summarizeConversationTitle, sendMessage,
     handleCancel, startEditMessage, regenerate, editMessage, switchBranch, routeChoice, setRouteChoice, resolveRoute,
-    handleKeyDown, copyMessage, branchTip, navigate
+    handleKeyDown, copyMessage, branchTip
   } = useChatController()
 
   return (
@@ -107,29 +106,9 @@ export default function ChatHub() {
           contextInfo={contextInfo}
           contextExpanded={ctxExpanded}
           onToggleContext={() => setCtxExpanded((value) => !value)}
-          ragEnabled={ragEnabled}
-          onToggleRag={() => toggleRag(!ragEnabled)}
-          ragPickerOpen={ragPickerOpen}
-          onToggleRagPicker={() => setRagPickerOpen((value) => !value)}
-          ragSources={ragSourcesList}
-          selectedSourceIds={ragSourceIds}
-          onSelectedSourceIdsChange={setRagSourceIds}
+          scope={scope}
+          onSaveScope={saveScope}
         />
-        {/* 知识增强已开启但无已索引源时的提示条 */}
-        {ragEnabled && ragSourcesList.length === 0 && (
-          <div className="flex items-center gap-2 px-4 py-2 bg-amber-500/5 border-b border-amber-500/20 text-sm">
-            <BookOpen className="w-4 h-4 text-amber-600 flex-shrink-0" />
-            <span className="text-amber-700">
-              当前空间还没有已索引的文档，知识增强将无法生效。
-            </span>
-            <button
-              onClick={() => navigate('/settings#rag')}
-              className="text-amber-600 hover:text-amber-700 underline underline-offset-2 font-medium ml-1"
-            >
-              前往设置建立索引 →
-            </button>
-          </div>
-        )}
 
         <ChatMessageList
           onResolveRoute={resolveRoute}

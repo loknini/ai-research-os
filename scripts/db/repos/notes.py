@@ -10,6 +10,7 @@ import sqlite3
 import time
 import uuid
 from datetime import datetime
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -72,6 +73,46 @@ async def get_note_by_id(note_id: str, space_id: str = DEFAULT_SPACE) -> Optiona
         return note_to_dict(row) if row else None
 
 
+async def search_library_note_rows(space_id: str, *, query: str, favorite: Optional[bool],
+                                   limit: int, offset: int) -> dict:
+    """Find notes and return a short excerpt around the first text match."""
+    where = " WHERE space_id = :space"
+    params = {"space": space_id, "query": query, "favorite": favorite,
+              "limit": limit, "offset": offset}
+    if favorite is not None:
+        where += " AND is_favorite = :favorite"
+    start = "1"
+    if query:
+        where += (" AND (instr(lower(title), lower(:query)) > 0"
+                  " OR instr(lower(content), lower(:query)) > 0)")
+        start = "max(1, instr(lower(content), lower(:query)) - 60)"
+    async with get_db() as conn:
+        await conn.execute("BEGIN")
+        total = await _fetchone(conn, "SELECT COUNT(*) AS n FROM notes" + where, params)
+        rows = await _fetchall(conn,
+            f"SELECT id, substr(title, 1, 600) AS title, substr(content, {start}, 240) AS excerpt, "
+            f"{start} - 1 AS excerptOffset, updated_at AS updatedAt, is_favorite "
+            "FROM notes" + where + " ORDER BY updated_at DESC, id ASC LIMIT :limit OFFSET :offset",
+            params)
+    return {"total": total["n"], "notes": [
+        {"id": r["id"], "title": r["title"], "excerpt": r["excerpt"],
+         "excerptOffset": r["excerptOffset"], "updatedAt": r["updatedAt"],
+         "isFavorite": bool(r["is_favorite"])} for r in rows]}
+
+
+async def get_library_note_excerpt(note_id: str, space_id: str, offset: int, limit: int) -> Optional[dict]:
+    """Read a bounded slice of a single space-scoped note."""
+    async with get_db() as conn:
+        row = await _fetchone(conn,
+            "SELECT id, substr(title, 1, 600) AS title, substr(content, ?, ?) AS excerpt, length(content) AS total, "
+            "updated_at AS updatedAt, is_favorite FROM notes WHERE id = ? AND space_id = ?",
+            (offset + 1, limit, note_id, space_id))
+    if row is None:
+        return None
+    return {"id": row["id"], "title": row["title"], "excerpt": row["excerpt"],
+            "total": row["total"], "updatedAt": row["updatedAt"], "isFavorite": bool(row["is_favorite"])}
+
+
 async def get_note_links(note_id: str, space_id: str = DEFAULT_SPACE) -> List[str]:
     """获取笔记的链接目标 ID 列表（按空间过滤）"""
     async with get_db() as conn:
@@ -90,10 +131,11 @@ async def get_linked_notes(note_id: str, space_id: str = DEFAULT_SPACE) -> List[
         return [row['source_note_id'] for row in rows]
 
 
-async def insert_note(note: Dict[str, Any], space_id: str = DEFAULT_SPACE) -> bool:
+async def insert_note(note: Dict[str, Any], space_id: str = DEFAULT_SPACE, *,
+                      transaction: aiosqlite.Connection | None = None) -> bool:
     """向某空间插入新笔记"""
     try:
-        async with get_db() as conn:
+        async with (nullcontext(transaction) if transaction is not None else get_db()) as conn:
             now = int(datetime.now().timestamp())
             await conn.execute('''
                 INSERT INTO notes
@@ -118,6 +160,8 @@ async def insert_note(note: Dict[str, Any], space_id: str = DEFAULT_SPACE) -> bo
             ))
             return True
     except Exception as e:
+        if transaction is not None:
+            raise
         print(f"Insert note error: {e}")
         return False
 
@@ -200,6 +244,8 @@ __all__ = [
     "note_to_dict",
     "get_all_notes",
     "get_note_by_id",
+    "search_library_note_rows",
+    "get_library_note_excerpt",
     "get_note_links",
     "get_linked_notes",
     "insert_note",

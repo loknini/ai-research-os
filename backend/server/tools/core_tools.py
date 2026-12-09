@@ -45,6 +45,7 @@ def _resolve_space(space_id: Optional[str]) -> str:
 
 @register_tool(
     "create_task",
+    display_name="创建任务", module="任务", surfaces=("chat", "team"),
     description="创建一个新的任务",
     parameters={
         "type": "object",
@@ -86,6 +87,7 @@ def create_task(params: Dict[str, Any], space_id: Optional[str] = None) -> Dict[
 
 @register_tool(
     "create_project",
+    display_name="创建项目", module="研发", surfaces=("chat", "team"),
     description="创建一个新的软件项目",
     parameters={
         "type": "object",
@@ -120,6 +122,7 @@ def create_project(params: Dict[str, Any], space_id: Optional[str] = None) -> Di
 
 @register_tool(
     "create_note",
+    display_name="创建笔记", module="知识库", surfaces=("chat", "team"),
     description="创建一篇知识笔记",
     parameters={
         "type": "object",
@@ -154,16 +157,27 @@ def create_note(params: Dict[str, Any], space_id: Optional[str] = None) -> Dict[
 
 @register_tool(
     "get_stats",
-    description="获取系统的统计数据（例如论文数量）",
-    parameters={"type": "object", "properties": {}},
+    display_name="工作台统计", module="工作台", surfaces=("chat", "team"),
+    description="读取当前空间的工作区统计。scope=workspace 统计论文、笔记、任务与项目；"
+                "scope=agents 盘点专家团队、团队节点、角色模板，以及活跃和待审批的后台运行。",
+    parameters={"type": "object", "properties": {
+        "scope": {"type": "string", "enum": ["workspace", "agents"], "default": "workspace"},
+    }, "additionalProperties": False},
     policy=POLICY_SAFE,
 )
 def get_stats(params: Dict[str, Any], space_id: Optional[str] = None) -> Dict[str, Any]:
+    scope = params.get("scope", "workspace")
+    if scope not in ("workspace", "agents") or params.keys() - {"scope"}:
+        return {"success": False, "error": "INVALID_TOOL_ARGUMENTS",
+                "message": "仅支持可选参数 scope，取值为 workspace 或 agents。"}
+    space = _resolve_space(space_id)
     try:
-        paper_count = run_coro_sync(
-            database.get_papers_count(space_id=_resolve_space(space_id))
-        )
-        return {"success": True, "stats": {"papers": paper_count}}
+        if scope == "agents":
+            from ..agents.teams import get_agent_inventory
+            stats = {"agents": run_coro_sync(get_agent_inventory(space))}
+        else:
+            stats = run_coro_sync(database.get_workspace_counts(space))
+        return {"success": True, "stats": stats}
     except Exception as exc:  # noqa: BLE001 - 统计失败不致命
         return {"success": False, "message": f"获取统计失败: {exc}"}
 

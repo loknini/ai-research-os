@@ -37,10 +37,24 @@ describe('streamChatCompletion', () => {
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, 'local-conversation')
     const payload = JSON.parse(vi.mocked(openEventStream).mock.calls[0][1]!.body as string)
     expect(payload.attachment_ids).toEqual(['pdf-one'])
+    expect(payload.current_attachment_ids).toEqual([])
     expect(payload.conversationId).toBe('local-conversation')
+    expect(payload.userMessageId).toBe('u2')
     expect(payload.messages.every((message: object) => !('metadata' in message))).toBe(true)
     await streamChatCompletion([{ id: 'other-branch', role: 'user', content: 'different topic', timestamp: 4 }], vi.fn())
     expect(JSON.parse(vi.mocked(openEventStream).mock.calls[1][1]!.body as string).attachment_ids).toEqual([])
+  })
+  it('刚上传的 PDF 只携带最近一批附件', async () => {
+    vi.mocked(openEventStream).mockResolvedValue(new Response('data: [DONE]\n\n'))
+    const upload = (id: string) => ({
+      id, role: 'user' as const, content: '请读', timestamp: 0, metadata: { attachments: [{ id }] },
+    })
+    await streamChatCompletion([upload('old'), upload('latest'), {
+      id: 'ask', role: 'user', timestamp: 1, content: '只看刚上传的PDF，作者的结论是什么？',
+    }], vi.fn())
+    const payload = JSON.parse(vi.mocked(openEventStream).mock.lastCall![1]!.body as string)
+    expect(payload.attachment_ids).toEqual(['latest'])
+    expect(payload.rag_auto).toBe(true)
   })
   it('shows attachment failures returned in the shared SSE message field', async () => {
     vi.mocked(openEventStream).mockResolvedValue(new Response('data: {"type":"error","message":"PDF cache missing"}\n\n'))
@@ -72,6 +86,19 @@ describe('streamChatCompletion', () => {
     expect(onSources).toHaveBeenCalledWith([], 'keyword')
     expect(onChunk).toHaveBeenCalledTimes(1)
     expect(onChunk).toHaveBeenCalledWith('answer without citations')
+  })
+
+  it('dispatches the ordered workspace references separately from answer text', async () => {
+    const references = { papers: [{ id: 'p2', title: '乙' }, { id: 'p1', title: '甲' }] }
+    vi.mocked(openEventStream).mockResolvedValue(new Response(
+      'data: ' + JSON.stringify({ type: 'workspace_refs', references }) + '\n\ndata: [DONE]\n\n',
+    ))
+    const onText = vi.fn()
+    const onRefs = vi.fn()
+    await streamChatCompletion([], onText, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, 'reference-conversation', onRefs)
+    expect(onRefs).toHaveBeenCalledWith(references)
+    expect(onText).not.toHaveBeenCalled()
   })
 
   it('按 SSE 协议解析跨帧文本、上下文与结束标记', async () => {

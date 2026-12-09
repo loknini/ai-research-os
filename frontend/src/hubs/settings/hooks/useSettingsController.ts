@@ -1,5 +1,6 @@
 import { apiRequest, downloadBlob, uploadForm } from '@/services/api'
 import React, { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { Bot, FileSearch, Plug, Puzzle } from 'lucide-react'
 import { toast } from '@/components/ui/toast'
 
@@ -157,10 +158,10 @@ export function useSettingsController() {
   // 下载中轮询 effect 见 loadLocalModels 定义之后（需引用它，避免 TDZ 报错）
 
   // 设置分类标签（支持 hash 驱动：#/rag → rag tab）
-  const [activeTab, setActiveTab] = useState<SettingsTab>(() => {
-    const hash = window.location.hash.replace('#', '')
-    return VALID_TABS.includes(hash as SettingsTab) ? (hash as SettingsTab) : 'general'
-  })
+  const location = useLocation()
+  const navigate = useNavigate()
+  const hash = location.hash.slice(1) as SettingsTab
+  const activeTab = VALID_TABS.includes(hash) ? hash : 'general'
   const SETTINGS_TABS: { id: SettingsTab; label: string; icon: React.ElementType }[] = [
     { id: 'general', label: '模型与 API', icon: Bot },
     { id: 'integrations', label: '集成服务', icon: Plug },
@@ -170,21 +171,13 @@ export function useSettingsController() {
 
   // 切换 tab：同步更新 hash（replaceState 不产生历史条目，避免后退栈污染）
   const changeTab = useCallback((tab: SettingsTab) => {
-    setActiveTab(tab)
-    history.replaceState(null, '', `#${tab}`)
-  }, [])
-
-  // 监听 hashchange：浏览器前进/后退或外部跳转（如 ChatHub 的「前往设置」）时同步 tab
-  useEffect(() => {
-    const onHashChange = () => {
-      const hash = window.location.hash.replace('#', '')
-      if (VALID_TABS.includes(hash as SettingsTab)) {
-        setActiveTab(hash as SettingsTab)
-      }
+    const search = new URLSearchParams(location.search)
+    if (tab !== 'extensions') {
+      search.delete('skill')
+      search.delete('version')
     }
-    window.addEventListener('hashchange', onHashChange)
-    return () => window.removeEventListener('hashchange', onHashChange)
-  }, [])
+    navigate({ pathname: location.pathname, search: search.toString(), hash: tab }, { replace: true })
+  }, [location.pathname, location.search, navigate])
 
   const loadLlmConfig = useCallback(async () => {
     try {
@@ -633,7 +626,7 @@ export function useSettingsController() {
   }
 
   return {
-    SETTINGS_TABS, swanlabConfig, setSwanlabConfig, apiKey, setApiKey, apiUrl, setApiUrl, enabled, setEnabled, autoSync, setAutoSync, isLoading, setIsLoading, isTesting, setIsTesting, testResult, setTestResult, simpletexToken, setSimpletexToken, showToken, setShowToken, isSavingToken, setIsSavingToken, bochaApiKey, setBochaApiKey, showBochaKey, setShowBochaKey, bochaConfigured, setBochaConfigured, bochaMasked, setBochaMasked, webSearchProvider, setWebSearchProvider, isSavingBocha, setIsSavingBocha, bochaStatus, setBochaStatus, fileInputRef, isExporting, setIsExporting, isImporting, setIsImporting, backupStatus, setBackupStatus, llmConfig, setLlmConfig, llmBaseUrl, setLlmBaseUrl, llmApiKey, setLlmApiKey, llmModel, setLlmModel, showLlmKey, setShowLlmKey, llmSaving, setLlmSaving, llmTesting, setLlmTesting, llmTestResult, setLlmTestResult, llmModels, setLlmModels, llmModelsLoading, setLlmModelsLoading, llmModelsError, setLlmModelsError, modelPickerOpen, setModelPickerOpen, embedProvider, setEmbedProvider, apiEmbedModel, setApiEmbedModel, localModels, setLocalModels, localModelSel, setLocalModelSel, localModelCustom, setLocalModelCustom, localModelsLoading, setLocalModelsLoading, embedResolveInfo, setEmbedResolveInfo, localEmbedError, setLocalEmbedError, embedConfigured, setEmbedConfigured, dlState, setDlState, dlTarget, setDlTarget, embedDownloadTarget, fetchDlStatus, startEmbedDownload, activeTab, setActiveTab, changeTab, loadLlmConfig, loadLocalModels, handleLlmTest, handleLlmSave, handleSaveBocha, handleFetchModels, loadConfig, loadIntegrationConfig, reloadProtectedSettings, handleTestConnection, handleSaveConfig, handleExportBackup, handleImportFile
+    SETTINGS_TABS, swanlabConfig, setSwanlabConfig, apiKey, setApiKey, apiUrl, setApiUrl, enabled, setEnabled, autoSync, setAutoSync, isLoading, setIsLoading, isTesting, setIsTesting, testResult, setTestResult, simpletexToken, setSimpletexToken, showToken, setShowToken, isSavingToken, setIsSavingToken, bochaApiKey, setBochaApiKey, showBochaKey, setShowBochaKey, bochaConfigured, setBochaConfigured, bochaMasked, setBochaMasked, webSearchProvider, setWebSearchProvider, isSavingBocha, setIsSavingBocha, bochaStatus, setBochaStatus, fileInputRef, isExporting, setIsExporting, isImporting, setIsImporting, backupStatus, setBackupStatus, llmConfig, setLlmConfig, llmBaseUrl, setLlmBaseUrl, llmApiKey, setLlmApiKey, llmModel, setLlmModel, showLlmKey, setShowLlmKey, llmSaving, setLlmSaving, llmTesting, setLlmTesting, llmTestResult, setLlmTestResult, llmModels, setLlmModels, llmModelsLoading, setLlmModelsLoading, llmModelsError, setLlmModelsError, modelPickerOpen, setModelPickerOpen, embedProvider, setEmbedProvider, apiEmbedModel, setApiEmbedModel, localModels, setLocalModels, localModelSel, setLocalModelSel, localModelCustom, setLocalModelCustom, localModelsLoading, setLocalModelsLoading, embedResolveInfo, setEmbedResolveInfo, localEmbedError, setLocalEmbedError, embedConfigured, setEmbedConfigured, dlState, setDlState, dlTarget, setDlTarget, embedDownloadTarget, fetchDlStatus, startEmbedDownload, activeTab, changeTab, loadLlmConfig, loadLocalModels, handleLlmTest, handleLlmSave, handleSaveBocha, handleFetchModels, loadConfig, loadIntegrationConfig, reloadProtectedSettings, handleTestConnection, handleSaveConfig, handleExportBackup, handleImportFile
   }
 }
 

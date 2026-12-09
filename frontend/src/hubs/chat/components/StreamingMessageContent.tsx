@@ -31,8 +31,11 @@ export function streamingBlocks(content: string) {
   })
 }
 
-export function StreamingMessageContent({ content, citationSources }: { content: string; citationSources?: RagSource[] }) {
+export function StreamingMessageContent({ content, citationSources, conversationId }: {
+  content: string; citationSources?: RagSource[]; conversationId?: string
+}) {
   const blocks = useMemo(() => streamingBlocks(content), [content])
   return <div className="space-y-3">{blocks.map(block => <MessageContent key={block.key}
-    content={block.content} deferCodeHighlight={block.deferCodeHighlight} citationSources={citationSources} />)}</div>
+    content={block.content} deferCodeHighlight={block.deferCodeHighlight} citationSources={citationSources}
+    conversationId={conversationId} />)}</div>
 }

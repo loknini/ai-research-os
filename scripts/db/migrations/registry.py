@@ -15,6 +15,9 @@ from . import v0007_chat_experts
 from . import v0008_chat_attachments
 from . import v0009_chat_task_routes
 from . import v0010_chat_task_route_runs
+from . import v0011_personal_skills
+from . import v0012_personal_skill_change_receipts
+from . import v0013_agent_run_note_deliveries
 from ..schema import validate_schema
 
 
@@ -107,6 +110,27 @@ def build_migrations(
             checksum=v0010_chat_task_route_runs.CHECKSUM,
             upgrade=v0010_chat_task_route_runs.upgrade,
             validate=v0010_chat_task_route_runs.validate,
+        ),
+        Migration(
+            version=v0011_personal_skills.VERSION,
+            name=v0011_personal_skills.NAME,
+            checksum=v0011_personal_skills.CHECKSUM,
+            upgrade=v0011_personal_skills.upgrade,
+            validate=v0011_personal_skills.validate,
+        ),
+        Migration(
+            version=v0012_personal_skill_change_receipts.VERSION,
+            name=v0012_personal_skill_change_receipts.NAME,
+            checksum=v0012_personal_skill_change_receipts.CHECKSUM,
+            upgrade=v0012_personal_skill_change_receipts.upgrade,
+            validate=v0012_personal_skill_change_receipts.validate,
+        ),
+        Migration(
+            version=v0013_agent_run_note_deliveries.VERSION,
+            name=v0013_agent_run_note_deliveries.NAME,
+            checksum=v0013_agent_run_note_deliveries.CHECKSUM,
+            upgrade=v0013_agent_run_note_deliveries.upgrade,
+            validate=v0013_agent_run_note_deliveries.validate,
         ),
     )
 

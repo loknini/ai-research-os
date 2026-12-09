@@ -5,6 +5,8 @@ import { fetchProjects, fetchTasks } from '@/hubs/task/services/tasksApi'
 import type { SoftwareProject, Task } from '@/types'
 import type { Message } from '../types'
 import type { RouteChoice, TaskRoute } from '../services/taskRouting'
+import { RunReceipt } from './RunReceipt'
+import { workspaceDetailHref } from '@/utils/chatLinks'
 
 const modes = { auto: '自动识别', chat: '只聊天', new: '新建任务', existing: '关联已有任务' }
 const selectClass = 'max-w-full rounded border border-border bg-background px-1.5 py-1 text-xs'
@@ -62,8 +64,8 @@ export function TaskRoutingControls({ choice, onChange, disabled }: {
 
 export type ResolveRoute = (messageId: string, choice: RouteChoice) => void
 
-export function TaskRoutingReceipt({ message, leaf, busy, onChoose, onOpen }: {
-  message: Message; leaf: boolean; busy: boolean; onChoose: ResolveRoute; onOpen?: () => void
+export function TaskRoutingReceipt({ message, conversationId, leaf, busy, onChoose, onOpen }: {
+  message: Message; conversationId?: string; leaf: boolean; busy: boolean; onChoose: ResolveRoute; onOpen?: () => void
 }) {
   const routing = message.metadata?.taskRouting as TaskRoute | undefined
   const request = message.metadata?.routingRequest as RouteChoice | undefined
@@ -76,20 +78,27 @@ export function TaskRoutingReceipt({ message, leaf, busy, onChoose, onOpen }: {
   }
   return <div className="my-1 space-y-1 rounded-lg border border-border bg-background p-2 text-xs text-foreground" role="status">
     <p>{routing.message}</p>
+    {routing.teamReason && <p>{routing.teamReason}</p>}
+    {routing.papers?.map(paper => <Link key={paper.id} className="block text-primary underline"
+      to={workspaceDetailHref('paper', paper.id, conversationId)} onClick={onOpen}>{paper.title}</Link>)}
+    {routing.reviewFocus && <p>研读重点 · {routing.reviewFocus}</p>}
+    {routing.noteRequested && <p>交付方式 · 保存到笔记</p>}
     {routing.kind === 'clarify' ? canChoose && <div className="flex flex-wrap gap-1.5">
+      {routing.paperCandidates?.map(paper => <button key={paper.id} className="rounded border px-2 py-1"
+        onClick={() => onChoose(message.id, { mode: 'auto', ...request, paperId: paper.id })}>{paper.title}</button>)}
       {routing.projectCandidates?.map(project => <button key={project.id} className="rounded border px-2 py-1 hover:bg-muted"
         onClick={() => onChoose(message.id, { mode: 'auto', ...request, projectId: project.id })}>{project.name}</button>)}
       {routing.candidates?.map(task => <button key={task.id} className="rounded border px-2 py-1 hover:bg-muted"
         onClick={() => onChoose(message.id, { ...request, mode: 'existing', taskId: task.id, projectId: task.projectId })}>
         {task.title}{task.projectName ? ' · ' + task.projectName : ''}
       </button>)}
-      {!routing.projectCandidates?.length && <button className="rounded border px-2 py-1 hover:bg-muted"
+      {routing.clarificationType !== 'paper' && !routing.projectCandidates?.length && <button className="rounded border px-2 py-1 hover:bg-muted"
         onClick={() => onChoose(message.id, { ...request, mode: 'new', taskId: undefined, projectId: routing.projectId ?? request?.projectId })}>单独新建任务</button>}
       <button className="rounded border px-2 py-1 hover:bg-muted" onClick={() => onChoose(message.id, { mode: 'chat' })}>只聊天</button>
     </div> : <div className="flex flex-wrap items-center gap-3">
       {routing.projectName && <span>{routing.projectName}</span>}
       {routing.taskId && <Link className="text-primary underline" to={'/task?task=' + encodeURIComponent(routing.taskId)} onClick={onOpen}>{routing.taskTitle || '查看任务'}</Link>}
-      {routing.runId && <Link className="text-primary underline" to={'/agent-runs?run=' + encodeURIComponent(routing.runId)} onClick={onOpen}>查看后台运行</Link>}
+      {routing.runId && <RunReceipt key={routing.runId} runId={routing.runId} conversationId={conversationId} onOpen={onOpen} />}
     </div>}
   </div>
 }

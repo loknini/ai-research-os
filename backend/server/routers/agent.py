@@ -153,8 +153,7 @@ def _validate_role_template(payload: dict) -> dict:
 
 @router.get("/role-templates")
 async def list_role_templates(space_id: str = Depends(get_space_id)):
-    custom = await db.database.list_agent_role_templates(space_id)
-    return {"success": True, "roleTemplates": agent_teams.list_builtin_role_templates() + custom}
+    return {"success": True, "roleTemplates": await agent_teams.list_role_templates(space_id)}
 
 
 @router.post("/role-templates")
@@ -288,26 +287,41 @@ async def get_run(
         events = await db.database.get_agent_run_events(run_id, space_id, after_id=after)
         pending = await db.database.list_agent_tool_approvals(run_id, space_id, status="pending")
         nodes = await db.database.list_agent_run_nodes(run_id, space_id)
-        primary_output = None
-        if run.get("teamSnapshot") and run.get("resultSummary"):
-            output_id = run["teamSnapshot"].get("outputNodeId")
-            result = run["resultSummary"].get(output_id, {})
-            primary_output = result.get("structured")
-            if primary_output is None:
-                primary_output = result.get("text")
         return {
             "success": True,
             "run": run,
             "events": events,
             "pendingApprovals": pending,
             "nodes": nodes,
-            "primaryOutput": primary_output,
+            "primaryOutput": db.database.run_primary_output(run),
+            "delivery": await db.database.get_run_note_delivery(space_id, run_id),
             "done": run["status"] in ("completed", "failed", "cancelled"),
         }
     except APIError:
         raise
     except Exception as exc:
         raise APIError(str(exc), code="GET_RUN_FAILED")
+
+
+@router.get("/runs/{run_id}/status")
+async def run_status(run_id: str, space_id: str = Depends(get_space_id)):
+    progress = await db.database.get_run_progress(space_id, run_id)
+    if progress is None:
+        raise APIError("当前空间找不到该运行", code="NOT_FOUND", status_code=404)
+    return {"success": True, "run": progress}
+
+
+@router.post("/runs/{run_id}/note")
+async def save_run_output_note(run_id: str, space_id: str = Depends(get_space_id)):
+    try:
+        delivery = await db.database.save_run_note(space_id, run_id, manual=True)
+    except LookupError as exc:
+        raise APIError(str(exc), code="NOT_FOUND", status_code=404)
+    except ValueError as exc:
+        raise APIError(str(exc), code="RUN_NOT_READY", status_code=409)
+    if delivery["status"] == "failed":
+        raise APIError(delivery["error"], code="NOTE_DELIVERY_FAILED", status_code=409)
+    return {"success": True, "delivery": delivery}
 
 
 @router.get("/runs/{run_id}/stream")

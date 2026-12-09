@@ -12,6 +12,7 @@ from ..cron_scheduler import start_scheduler, stop_scheduler
 from ..development.runner import start_development_runner, stop_development_runner
 from ..rag import runner as rag_runner
 from ..services.backup import recover_interrupted_import
+from ..services.run_note_delivery import dispatch_run_notes
 from .admin_access import startup_security_message
 from .health import _INSTANCE_ID
 from .instance_guard import beat, heartbeat_loop, list_siblings
@@ -59,18 +60,21 @@ async def lifespan(_app: FastAPI):
     start_development_runner()
     rag_stop = asyncio.Event()
     rag_task = asyncio.create_task(rag_runner.dispatcher(rag_stop))
+    delivery_stop = asyncio.Event()
+    delivery_task = asyncio.create_task(dispatch_run_notes(delivery_stop))
     try:
         yield
     finally:
         if heartbeat_stop is not None:
             heartbeat_stop.set()
         rag_stop.set()
+        delivery_stop.set()
         stop_development_runner()
         stop_scheduler()
 
         # 事件循环关闭前等待异步常驻任务真正退出；只设置 Event 而不等待会让
         # aiosqlite 工作线程在已关闭的 loop 上回调，产生 Event loop is closed。
-        tasks = [task for task in (heartbeat_task, rag_task) if task is not None]
+        tasks = [task for task in (heartbeat_task, rag_task, delivery_task) if task is not None]
         if tasks:
             try:
                 await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=6.0)

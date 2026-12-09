@@ -202,8 +202,15 @@ def test_v3_upgrade_keeps_old_chunks_and_history(tmp_path, monkeypatch):
     original = database.DATA_DIR, database.DB_PATH
     database.configure_paths(data_dir=tmp_path, db_path=tmp_path / "upgrade.db")
     registry = database.build_migrations
+    expected_history = []
+
+    def migrations_to_v3(*args, **kwargs):
+        migrations = registry(*args, **kwargs)
+        expected_history.extend((m.version, m.checksum) for m in migrations)
+        return migrations[:3]
+
     async def check():
-        monkeypatch.setattr(database, "build_migrations", lambda *a, **k: registry(*a, **k)[:3])
+        monkeypatch.setattr(database, "build_migrations", migrations_to_v3)
         await database.init_db()
         async with database.get_db() as conn:
             await conn.execute("INSERT INTO rag_chunks(id,space_id,source_id,doc_id,chunk_index,content) VALUES('old','alpha','s','d',0,'old evidence')")
@@ -215,7 +222,7 @@ def test_v3_upgrade_keeps_old_chunks_and_history(tmp_path, monkeypatch):
             after = await (await conn.execute("SELECT version, checksum FROM schema_migrations ORDER BY version")).fetchall()
             row = await (await conn.execute("SELECT content,provenance FROM rag_chunks WHERE id='old'")).fetchone()
         assert [tuple(r) for r in before] == [tuple(r) for r in after[:3]]
-        assert [r["version"] for r in after] == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        assert [tuple(r) for r in after] == expected_history
         assert row["content"] == "old evidence" and row["provenance"] is None
     try:
         asyncio.run(check())

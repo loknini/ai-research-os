@@ -76,6 +76,15 @@ describe('API transport', () => {
     })
   })
 
+  it('uses the space captured before navigation for deferred API calls', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL, init?: RequestInit) => {
+      expect(new Headers(init?.headers).get('X-Space-Key')).toBe('old-space')
+      expect(init).not.toHaveProperty('spaceKey')
+      return jsonResponse({ success: true })
+    }))
+    await apiRequest('/api/example', { spaceKey: ' Old-Space ' })
+  })
+
   it('never sends local credentials to a cross-origin API-looking URL', async () => {
     vi.stubGlobal('fetch', vi.fn(async (_input: string | URL, init?: RequestInit) => {
       const headers = new Headers(init?.headers)
